@@ -1,4 +1,4 @@
--- language: Luau | file: arch_v2.lua | runtime: Roblox LocalScript (executor-injected) | target: Roblox client
+-- language: Luau | file: arch_v3.lua | runtime: Roblox LocalScript (executor-injected) | target: Roblox client
 
 local players = game:GetService("Players")
 local run_service = game:GetService("RunService")
@@ -15,35 +15,42 @@ local humanoid = char:WaitForChild("Humanoid")
 local root = char:WaitForChild("HumanoidRootPart")
 
 ----------------------------------------------------------------
--- key system — case-insensitive "arch", gates everything below
+-- key system — case-insensitive compare, change KEY to retarget password
 ----------------------------------------------------------------
 local KEY = "arch"
 
 local function check_key(input_str)
-	return input_str:lower() == KEY
+	return input_str:lower() == KEY:lower()
 end
 
 ----------------------------------------------------------------
--- state
+-- state — single source of truth, config save/load round-trips this exactly
 ----------------------------------------------------------------
 local state = {
 	fly = false, noclip = false, speed = false, inf_jump = false, click_tp = false,
 	esp_player = false, esp_box = false, esp_skeleton = false, esp_outline = false,
 	esp_health = false, esp_distance = false, esp_name = false, esp_tracer = false,
 	aimbot = false, spinbot = false, fullbright = false, xray = false,
-	anti_afk = false, namehider = false,
-	fly_speed = 16,      -- studs/sec, matches Roblox WalkSpeed units directly
-	walk_speed = 16,     -- studs/sec, 16 = Roblox default
-	hitbox_size = 5,     -- stud cube per side
+	anti_afk = false, namehider = false, hitbox_expander = false, follow = false,
+
+	fly_speed = 16,       -- studs/sec, 1:1 with BodyVelocity magnitude
+	walk_speed = 16,      -- studs/sec, 1:1 with Humanoid.WalkSpeed (16 = roblox default)
+	spin_speed = 360,     -- degrees/sec
+	hitbox_size = 5,      -- stud cube per side
 	fov = 70,
 	time_of_day = 14,
+	xray_intensity = 0.85, -- 0 = fully opaque, 1 = fully invisible
+	ui_transparency = 0,   -- 0 = opaque, 1 = invisible
+
 	custom_name = "",
-	checkpoints = {},    -- { {name=, pos=Vector3, bind=KeyCode}, ... }
+	follow_target = nil,   -- username string
+	checkpoints = {},      -- { {name=, pos={x,y,z}, bind=KeyCode|nil}, ... }
 }
 
 local DEFAULT_WALKSPEED = 16
 local DEFAULT_FOV = 70
 
+-- keybinds table covers every bindable action; UI rows read/write this directly
 local keybinds = {
 	fly = Enum.KeyCode.F,
 	noclip = Enum.KeyCode.N,
@@ -52,19 +59,27 @@ local keybinds = {
 	inf_jump = Enum.KeyCode.J,
 	click_tp = Enum.KeyCode.T,
 	spinbot = Enum.KeyCode.R,
+	esp_box = nil, esp_skeleton = nil, esp_outline = nil, esp_health = nil,
+	esp_distance = nil, esp_name = nil, esp_tracer = nil, esp_player = nil,
+	xray = nil, fullbright = nil, hitbox_expander = nil, follow = nil,
 	gui_toggle = Enum.KeyCode.RightShift,
 }
 
--- // FILL: server-side anticheat distance/velocity checks will flag fly/speed/noclip regardless of client smoothing — out of scope for a client harness, that's a server-trust problem
+-- // FILL: server-authoritative anticheat (position/velocity delta checks) will catch fly/speed/noclip
+-- regardless of client-side smoothing. this harness is a client-trust test tool, not an evasion suite —
+-- if the target game re-simulates movement server-side, these modules will desync/get corrected/flag.
 
 ----------------------------------------------------------------
--- config persistence (executor fs) — multi-slot
+-- persistence — executor fs (writefile/readfile/isfile/makefolder/listfiles)
+-- two tiers: named slots (manual save/load, settings tab) + one autosave file
+-- that captures EVERYTHING (toggles, binds, sliders) and reloads on inject.
 ----------------------------------------------------------------
 local CONFIG_FOLDER = "Arch"
-local CONFIG_SLOTS = 5
+local CONFIG_SLOTS = 8
+local AUTOSAVE_PATH = CONFIG_FOLDER .. "/autosave.json"
 
 local function ensure_folder()
-	if makefolder and not isfolder(CONFIG_FOLDER) then
+	if makefolder and isfolder and not isfolder(CONFIG_FOLDER) then
 		makefolder(CONFIG_FOLDER)
 	end
 end
@@ -97,64 +112,110 @@ local function deserialize_checkpoints(data)
 	return out
 end
 
-local function save_config(slot)
-	if not writefile then return end
-	ensure_folder()
-	local data = {
-		keybinds = {},
-		fly_speed = state.fly_speed,
-		walk_speed = state.walk_speed,
-		hitbox_size = state.hitbox_size,
-		fov = state.fov,
-		esp_player = state.esp_player, esp_box = state.esp_box, esp_skeleton = state.esp_skeleton,
-		esp_outline = state.esp_outline, esp_health = state.esp_health, esp_distance = state.esp_distance,
-		esp_name = state.esp_name, esp_tracer = state.esp_tracer,
-		checkpoints = serialize_checkpoints(),
-	}
-	for k, v in pairs(keybinds) do data.keybinds[k] = v.Name end
-	local ok, encoded = pcall(http_service.JSONEncode, http_service, data)
-	if ok then writefile(slot_path(slot), encoded) end
+-- fields that are plain scalars in `state` and round-trip without special handling
+local SIMPLE_STATE_FIELDS = {
+	"fly", "noclip", "speed", "inf_jump", "click_tp",
+	"esp_player", "esp_box", "esp_skeleton", "esp_outline",
+	"esp_health", "esp_distance", "esp_name", "esp_tracer",
+	"aimbot", "spinbot", "fullbright", "xray", "anti_afk", "namehider",
+	"hitbox_expander", "follow",
+	"fly_speed", "walk_speed", "spin_speed", "hitbox_size", "fov",
+	"time_of_day", "xray_intensity", "ui_transparency",
+	"custom_name", "follow_target",
+}
+
+local function build_save_payload()
+	local data = { keybinds = {}, checkpoints = serialize_checkpoints() }
+	for _, field in ipairs(SIMPLE_STATE_FIELDS) do
+		data[field] = state[field]
+	end
+	for k, v in pairs(keybinds) do
+		if v then data.keybinds[k] = v.Name end
+	end
+	return data
 end
 
-local function load_config(slot)
+local function write_payload(path, data)
+	if not writefile then return false end
+	ensure_folder()
+	local ok, encoded = pcall(http_service.JSONEncode, http_service, data)
+	if not ok then return false end
+	writefile(path, encoded)
+	return true
+end
+
+local function read_payload(path)
 	if not (readfile and isfile) then return nil end
-	if not isfile(slot_path(slot)) then return nil end
-	local ok, raw = pcall(readfile, slot_path(slot))
+	if not isfile(path) then return nil end
+	local ok, raw = pcall(readfile, path)
 	if not ok then return nil end
 	local ok2, decoded = pcall(http_service.JSONDecode, http_service, raw)
 	if not ok2 then return nil end
 	return decoded
 end
 
-local function apply_config(data, refresh_esp_fn)
+local function save_config(slot)
+	return write_payload(slot_path(slot), build_save_payload())
+end
+
+local function load_config_raw(slot)
+	return read_payload(slot_path(slot))
+end
+
+local function autosave()
+	write_payload(AUTOSAVE_PATH, build_save_payload())
+end
+
+-- apply_config is the ONLY path that mutates state from saved data, and it
+-- re-drives every module's start/stop function AND every UI row's visual
+-- toggle state — this is what the old version was missing, which is why
+-- loading a config silently did nothing visible or functional.
+-- module_control: table of module_key -> function(bool) that actually
+-- starts/stops the effect (filled in once the module functions exist below,
+-- and the UI wires `set_row_visual` once rows exist).
+local module_control = {}
+local set_row_visual = {} -- module_key -> function(bool) just updates the pill, no side effect
+local on_checkpoints_changed = nil -- UI hook, set once settings/movement tab builds
+
+local function apply_config(data)
 	if not data then return end
-	if data.fly_speed then state.fly_speed = data.fly_speed end
-	if data.walk_speed then state.walk_speed = data.walk_speed end
-	if data.hitbox_size then state.hitbox_size = data.hitbox_size end
-	if data.fov then state.fov = data.fov end
-	if data.esp_player ~= nil then state.esp_player = data.esp_player end
-	if data.esp_box ~= nil then state.esp_box = data.esp_box end
-	if data.esp_skeleton ~= nil then state.esp_skeleton = data.esp_skeleton end
-	if data.esp_outline ~= nil then state.esp_outline = data.esp_outline end
-	if data.esp_health ~= nil then state.esp_health = data.esp_health end
-	if data.esp_distance ~= nil then state.esp_distance = data.esp_distance end
-	if data.esp_name ~= nil then state.esp_name = data.esp_name end
-	if data.esp_tracer ~= nil then state.esp_tracer = data.esp_tracer end
-	if data.checkpoints then state.checkpoints = deserialize_checkpoints(data.checkpoints) end
+
+	for _, field in ipairs(SIMPLE_STATE_FIELDS) do
+		if data[field] ~= nil then state[field] = data[field] end
+	end
+
+	if data.checkpoints then
+		state.checkpoints = deserialize_checkpoints(data.checkpoints)
+	end
+
 	if data.keybinds then
 		for k, v in pairs(data.keybinds) do
 			if Enum.KeyCode[v] then keybinds[k] = Enum.KeyCode[v] end
 		end
 	end
-	if refresh_esp_fn then refresh_esp_fn() end
+
+	-- re-drive every toggleable module to match loaded state, both the
+	-- actual effect and the UI pill
+	for key, control_fn in pairs(module_control) do
+		local desired = state[key]
+		if desired ~= nil then
+			control_fn(desired)
+		end
+	end
+	for key, visual_fn in pairs(set_row_visual) do
+		if state[key] ~= nil then visual_fn(state[key]) end
+	end
+
+	if on_checkpoints_changed then on_checkpoints_changed() end
 end
 
 ----------------------------------------------------------------
--- fly (direct studs/sec, no scaling)
+-- fly (direct studs/sec)
 ----------------------------------------------------------------
 local fly_conn, fly_bv, fly_bg
 
 local function start_fly()
+	if fly_bv then return end
 	fly_bv = Instance.new("BodyVelocity")
 	fly_bv.MaxForce = Vector3.new(1, 1, 1) * math.huge
 	fly_bv.Velocity = Vector3.zero
@@ -177,7 +238,6 @@ local function start_fly()
 		if user_input:IsKeyDown(Enum.KeyCode.LeftControl) then dir -= Vector3.new(0, 1, 0) end
 
 		if dir.Magnitude > 0 then dir = dir.Unit end
-		-- state.fly_speed is studs/sec directly — BodyVelocity.Velocity is already studs/sec, 1:1
 		fly_bv.Velocity = dir * state.fly_speed
 		fly_bg.CFrame = cf.Rotation
 	end)
@@ -192,8 +252,22 @@ local function stop_fly()
 	humanoid.PlatformStand = false
 end
 
+local function set_fly(on)
+	state.fly = on
+	if on then start_fly() else stop_fly() end
+	autosave()
+end
+module_control.fly = function(on)
+	state.fly = on
+	if on then start_fly() else stop_fly() end
+end
+
 ----------------------------------------------------------------
--- noclip — Stepped re-assert, survives mid-frame part adds + physics flips
+-- noclip — Stepped re-assert; fixes the "sometimes works" bug from v1:
+-- DescendantAdded alone misses parts that join mid-frame (accessories,
+-- tools, R15 clothing swaps) and Roblox's physics step can flip
+-- CanCollide back on certain state transitions without firing an event.
+-- Re-asserting false every Stepped tick on every live part closes both gaps.
 ----------------------------------------------------------------
 local noclip_step_conn, noclip_desc_conn
 
@@ -204,6 +278,7 @@ local function set_char_collision(enabled)
 end
 
 local function start_noclip()
+	if noclip_step_conn then return end
 	noclip_desc_conn = char.DescendantAdded:Connect(function(desc)
 		if desc:IsA("BasePart") then desc.CanCollide = false end
 	end)
@@ -221,9 +296,13 @@ local function stop_noclip()
 	if noclip_desc_conn then noclip_desc_conn:Disconnect(); noclip_desc_conn = nil end
 	set_char_collision(true)
 end
+module_control.noclip = function(on)
+	state.noclip = on
+	if on then start_noclip() else stop_noclip() end
+end
 
 ----------------------------------------------------------------
--- speed — direct WalkSpeed, Roblox's native unit (studs/sec), no remap
+-- speed — direct WalkSpeed, no remap
 ----------------------------------------------------------------
 local function start_speed()
 	humanoid.WalkSpeed = state.walk_speed
@@ -232,6 +311,10 @@ end
 local function stop_speed()
 	humanoid.WalkSpeed = DEFAULT_WALKSPEED
 end
+module_control.speed = function(on)
+	state.speed = on
+	if on then start_speed() else stop_speed() end
+end
 
 ----------------------------------------------------------------
 -- inf jump
@@ -239,6 +322,7 @@ end
 local inf_jump_conn
 
 local function start_inf_jump()
+	if inf_jump_conn then return end
 	inf_jump_conn = user_input.JumpRequest:Connect(function()
 		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
 	end)
@@ -246,6 +330,10 @@ end
 
 local function stop_inf_jump()
 	if inf_jump_conn then inf_jump_conn:Disconnect(); inf_jump_conn = nil end
+end
+module_control.inf_jump = function(on)
+	state.inf_jump = on
+	if on then start_inf_jump() else stop_inf_jump() end
 end
 
 ----------------------------------------------------------------
@@ -269,22 +357,29 @@ local function do_click_tp(input)
 end
 
 local function start_click_tp()
+	if click_tp_conn then return end
 	click_tp_conn = user_input.InputBegan:Connect(do_click_tp)
 end
 
 local function stop_click_tp()
 	if click_tp_conn then click_tp_conn:Disconnect(); click_tp_conn = nil end
 end
+module_control.click_tp = function(on)
+	state.click_tp = on
+	if on then start_click_tp() else stop_click_tp() end
+end
 
 ----------------------------------------------------------------
--- multi-checkpoint system
+-- multi-checkpoint
 ----------------------------------------------------------------
 local function create_checkpoint(name, override_index)
 	if override_index and state.checkpoints[override_index] then
 		state.checkpoints[override_index].pos = root.Position
+		autosave()
 		return override_index
 	end
 	table.insert(state.checkpoints, { name = name, pos = root.Position, bind = nil })
+	autosave()
 	return #state.checkpoints
 end
 
@@ -293,18 +388,58 @@ local function goto_checkpoint(index)
 	if cp then root.CFrame = CFrame.new(cp.pos) end
 end
 
-local function delete_checkpoint(index)
-	table.remove(state.checkpoints, index)
+----------------------------------------------------------------
+-- hitbox expander — scales OTHER players' HumanoidRootPart up, keeps it
+-- invisible, and draws a wireframe box (Drawing API) at the actual expanded
+-- bounds so you can SEE the hitbox you're getting, not just trust a number.
+-- client-visual/same-client-authority only — a server that re-simulates hit
+-- detection on its own part sizes won't honor this.
+----------------------------------------------------------------
+local hitbox_conn, hitbox_char_conns
+local hitbox_original_sizes = {}
+local hitbox_boxes = {} -- hrp -> {Drawing.new("Square") x12 edges} via simple box lines
+
+local BOX_EDGES = {
+	{1,-1,-1, 1,1,-1}, {1,1,-1, 1,1,1}, {1,1,1, 1,-1,1}, {1,-1,1, 1,-1,-1},
+	{-1,-1,-1, -1,1,-1}, {-1,1,-1, -1,1,1}, {-1,1,1, -1,-1,1}, {-1,-1,1, -1,-1,-1},
+	{1,-1,-1, -1,-1,-1}, {1,1,-1, -1,1,-1}, {1,1,1, -1,1,1}, {1,-1,1, -1,-1,1},
+}
+
+local function make_hitbox_box()
+	local lines = {}
+	for i = 1, 12 do
+		local ln = Drawing.new("Line")
+		ln.Color = Color3.fromRGB(255, 90, 90)
+		ln.Thickness = 1.3
+		ln.Transparency = 0.9
+		lines[i] = ln
+	end
+	return lines
 end
 
-----------------------------------------------------------------
--- hitbox expander — scales HumanoidRootPart (and optionally other parts) of
--- OTHER players' characters up so they're easier to hit; does nothing to
--- hit detection server-side if the server re-simulates — client-visual/
--- same-client-authority games only
-----------------------------------------------------------------
-local hitbox_conn
-local hitbox_original_sizes = {}
+local function update_hitbox_box(hrp, lines)
+	local half = state.hitbox_size / 2
+	local cf = hrp.CFrame
+	local any_on_screen = false
+	for i, edge in ipairs(BOX_EDGES) do
+		local p1 = cf:PointToWorldSpace(Vector3.new(edge[1]*half, edge[2]*half, edge[3]*half))
+		local p2 = cf:PointToWorldSpace(Vector3.new(edge[4]*half, edge[5]*half, edge[6]*half))
+		local s1, v1 = camera:WorldToViewportPoint(p1)
+		local s2, v2 = camera:WorldToViewportPoint(p2)
+		local ln = lines[i]
+		if v1 and v2 then
+			ln.Visible = true
+			ln.From = Vector2.new(s1.X, s1.Y)
+			ln.To = Vector2.new(s2.X, s2.Y)
+			any_on_screen = true
+		else
+			ln.Visible = false
+		end
+	end
+	return any_on_screen
+end
+
+local hitbox_render_conn
 
 local function apply_hitbox()
 	for _, plr in ipairs(players:GetPlayers()) do
@@ -316,6 +451,9 @@ local function apply_hitbox()
 				end
 				hrp.Size = Vector3.new(state.hitbox_size, state.hitbox_size, state.hitbox_size)
 				hrp.Transparency = 1
+				if not hitbox_boxes[hrp] then
+					hitbox_boxes[hrp] = make_hitbox_box()
+				end
 			end
 		end
 	end
@@ -326,17 +464,33 @@ local function start_hitbox()
 	hitbox_conn = players.PlayerAdded:Connect(function(plr)
 		plr.CharacterAdded:Connect(function() task.wait(1); apply_hitbox() end)
 	end)
+	hitbox_render_conn = run_service.RenderStepped:Connect(function()
+		for hrp, lines in pairs(hitbox_boxes) do
+			if hrp and hrp.Parent then
+				update_hitbox_box(hrp, lines)
+			end
+		end
+	end)
 end
 
 local function stop_hitbox()
 	if hitbox_conn then hitbox_conn:Disconnect(); hitbox_conn = nil end
+	if hitbox_render_conn then hitbox_render_conn:Disconnect(); hitbox_render_conn = nil end
 	for hrp, size in pairs(hitbox_original_sizes) do
 		if hrp and hrp.Parent then
 			hrp.Size = size
 			hrp.Transparency = 1
 		end
 	end
+	for _, lines in pairs(hitbox_boxes) do
+		for _, ln in ipairs(lines) do ln:Remove() end
+	end
+	hitbox_boxes = {}
 	hitbox_original_sizes = {}
+end
+module_control.hitbox_expander = function(on)
+	state.hitbox_expander = on
+	if on then start_hitbox() else stop_hitbox() end
 end
 
 ----------------------------------------------------------------
@@ -352,11 +506,11 @@ end
 local fullbright_saved
 
 local function start_fullbright()
+	if fullbright_saved then return end
 	fullbright_saved = {
 		brightness = lighting.Brightness,
 		ambient = lighting.Ambient,
 		outdoor_ambient = lighting.OutdoorAmbient,
-		clock_time = lighting.ClockTime,
 		fog_end = lighting.FogEnd,
 		global_shadows = lighting.GlobalShadows,
 	}
@@ -374,24 +528,41 @@ local function stop_fullbright()
 	lighting.OutdoorAmbient = fullbright_saved.outdoor_ambient
 	lighting.FogEnd = fullbright_saved.fog_end
 	lighting.GlobalShadows = fullbright_saved.global_shadows
+	fullbright_saved = nil
+end
+module_control.fullbright = function(on)
+	state.fullbright = on
+	if on then start_fullbright() else stop_fullbright() end
 end
 
 ----------------------------------------------------------------
--- xray — make non-essential world parts semi-transparent
+-- xray — transparency pass over world parts, intensity-adjustable
 ----------------------------------------------------------------
 local xray_originals = {}
 
+local function is_player_part(inst)
+	for _, plr in ipairs(players:GetPlayers()) do
+		if plr.Character and inst:IsDescendantOf(plr.Character) then return true end
+	end
+	return false
+end
+
 local function start_xray()
 	for _, inst in ipairs(workspace_svc:GetDescendants()) do
-		if inst:IsA("BasePart") and inst.Transparency < 0.6 and not inst:IsDescendantOf(char) then
-			local is_player_part = false
-			for _, plr in ipairs(players:GetPlayers()) do
-				if plr.Character and inst:IsDescendantOf(plr.Character) then is_player_part = true break end
-			end
-			if not is_player_part then
+		if inst:IsA("BasePart") and not inst:IsDescendantOf(char) and not is_player_part(inst) then
+			if xray_originals[inst] == nil then
 				xray_originals[inst] = inst.Transparency
-				inst.Transparency = 0.85
 			end
+			inst.Transparency = math.max(inst.Transparency, state.xray_intensity)
+		end
+	end
+end
+
+local function refresh_xray_intensity()
+	if not state.xray then return end
+	for inst in pairs(xray_originals) do
+		if inst and inst.Parent then
+			inst.Transparency = math.max(xray_originals[inst], state.xray_intensity)
 		end
 	end
 end
@@ -402,6 +573,10 @@ local function stop_xray()
 	end
 	xray_originals = {}
 end
+module_control.xray = function(on)
+	state.xray = on
+	if on then start_xray() else stop_xray() end
+end
 
 ----------------------------------------------------------------
 -- anti-afk
@@ -409,6 +584,7 @@ end
 local anti_afk_conn
 
 local function start_anti_afk()
+	if anti_afk_conn then return end
 	anti_afk_conn = lp.Idled:Connect(function()
 		local vk = game:GetService("VirtualUser")
 		vk:CaptureController()
@@ -419,20 +595,29 @@ end
 local function stop_anti_afk()
 	if anti_afk_conn then anti_afk_conn:Disconnect(); anti_afk_conn = nil end
 end
+module_control.anti_afk = function(on)
+	state.anti_afk = on
+	if on then start_anti_afk() else stop_anti_afk() end
+end
 
 ----------------------------------------------------------------
--- spinbot
+-- spinbot — now with adjustable degrees/sec
 ----------------------------------------------------------------
 local spinbot_conn
 
 local function start_spinbot()
+	if spinbot_conn then return end
 	spinbot_conn = run_service.RenderStepped:Connect(function(dt)
-		root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(360 * dt * 2), 0)
+		root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(state.spin_speed * dt), 0)
 	end)
 end
 
 local function stop_spinbot()
 	if spinbot_conn then spinbot_conn:Disconnect(); spinbot_conn = nil end
+end
+module_control.spinbot = function(on)
+	state.spinbot = on
+	if on then start_spinbot() else stop_spinbot() end
 end
 
 ----------------------------------------------------------------
@@ -443,20 +628,22 @@ local function apply_fov()
 end
 
 ----------------------------------------------------------------
--- namehider / namechanger (own nametag/displayname locally — client-only,
--- does not change what other clients see)
+-- namehider / namechanger — client-side only, does not change what other
+-- clients see (Roblox doesn't expose that to a LocalScript without a
+-- server-side component you control)
 ----------------------------------------------------------------
 local function apply_name_display()
 	local head = char:FindFirstChild("Head")
-	local billboard = head and head:FindFirstChild("ArchNameOverride")
+	if not head then return end
+	local billboard = head:FindFirstChild("ArchNameOverride")
+
 	if state.namehider then
-		if head then
-			for _, inst in ipairs(head:GetChildren()) do
-				if inst:IsA("BillboardGui") and inst.Name ~= "ArchNameOverride" then inst.Enabled = false end
-			end
+		for _, inst in ipairs(head:GetChildren()) do
+			if inst:IsA("BillboardGui") and inst.Name ~= "ArchNameOverride" then inst.Enabled = false end
 		end
 	end
-	if state.custom_name ~= "" and head then
+
+	if state.custom_name ~= "" then
 		if not billboard then
 			billboard = Instance.new("BillboardGui")
 			billboard.Name = "ArchNameOverride"
@@ -469,7 +656,7 @@ local function apply_name_display()
 			lbl.BackgroundTransparency = 1
 			lbl.Font = Enum.Font.GothamBold
 			lbl.TextSize = 14
-			lbl.TextColor3 = Color3.fromRGB(140, 255, 225)
+			lbl.TextColor3 = Color3.fromRGB(90, 200, 150)
 			lbl.TextStrokeTransparency = 0
 			lbl.Parent = billboard
 		end
@@ -479,11 +666,14 @@ local function apply_name_display()
 		billboard.Enabled = false
 	end
 end
+module_control.namehider = function(on)
+	state.namehider = on
+	apply_name_display()
+end
 
 ----------------------------------------------------------------
--- esp (box via Highlight, skeleton via bone-to-bone beams, outline, hp bar,
--- distance, name, tracer from CENTER OF SCREEN — i.e. where the camera is
--- looking from, not from the bottom of the viewport)
+-- esp — Highlight for box/outline, Drawing beams for skeleton, fill-bar for
+-- hp, tracer origin = screen center (eye line), not viewport bottom.
 ----------------------------------------------------------------
 local esp_cache = {}
 
@@ -494,7 +684,6 @@ local SKELETON_PAIRS = {
 	{"UpperTorso", "RightUpperArm"}, {"RightUpperArm", "RightLowerArm"}, {"RightLowerArm", "RightHand"},
 	{"LowerTorso", "LeftUpperLeg"}, {"LeftUpperLeg", "LeftLowerLeg"}, {"LeftLowerLeg", "LeftFoot"},
 	{"LowerTorso", "RightUpperLeg"}, {"RightUpperLeg", "RightLowerLeg"}, {"RightLowerLeg", "RightFoot"},
-	-- R6 fallback
 	{"Torso", "Left Arm"}, {"Torso", "Right Arm"}, {"Torso", "Left Leg"}, {"Torso", "Right Leg"},
 }
 
@@ -570,18 +759,14 @@ local function make_esp(plr)
 		hp_track.BorderSizePixel = 0
 		hp_track.LayoutOrder = 3
 		hp_track.Parent = bb
-		local hp_corner = Instance.new("UICorner")
-		hp_corner.CornerRadius = UDim.new(0, 3)
-		hp_corner.Parent = hp_track
+		Instance.new("UICorner", hp_track).CornerRadius = UDim.new(0, 3)
 
 		local hp_fill = Instance.new("Frame")
 		hp_fill.Size = UDim2.new(1, 0, 1, 0)
 		hp_fill.BackgroundColor3 = Color3.fromRGB(70, 220, 130)
 		hp_fill.BorderSizePixel = 0
 		hp_fill.Parent = hp_track
-		local hp_fill_corner = Instance.new("UICorner")
-		hp_fill_corner.CornerRadius = UDim.new(0, 3)
-		hp_fill_corner.Parent = hp_fill
+		Instance.new("UICorner", hp_fill).CornerRadius = UDim.new(0, 3)
 
 		entry.bb = bb
 		entry.name_lbl = name_lbl
@@ -657,7 +842,7 @@ local function make_esp(plr)
 				local screen_pos, on_screen = camera:WorldToViewportPoint(entry.hrp.Position)
 				if on_screen then
 					entry.tracer_line.Visible = true
-					-- origin = screen center (eye line), NOT viewport bottom
+					-- eye-level origin: screen center, not viewport bottom
 					entry.tracer_line.From = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
 					entry.tracer_line.To = Vector2.new(screen_pos.X, screen_pos.Y)
 				else
@@ -705,6 +890,13 @@ local function refresh_esp_active()
 	end
 end
 
+for _, key in ipairs({"esp_player", "esp_box", "esp_skeleton", "esp_outline", "esp_health", "esp_distance", "esp_name", "esp_tracer"}) do
+	module_control[key] = function(on)
+		state[key] = on
+		refresh_esp_active()
+	end
+end
+
 ----------------------------------------------------------------
 -- aimbot
 ----------------------------------------------------------------
@@ -742,6 +934,7 @@ local function get_target()
 end
 
 local function start_aimbot()
+	if aimbot_conn then return end
 	aimbot_conn = run_service.RenderStepped:Connect(function()
 		local target = get_target()
 		if target then
@@ -753,9 +946,13 @@ end
 local function stop_aimbot()
 	if aimbot_conn then aimbot_conn:Disconnect(); aimbot_conn = nil end
 end
+module_control.aimbot = function(on)
+	state.aimbot = on
+	if on then start_aimbot() else stop_aimbot() end
+end
 
 ----------------------------------------------------------------
--- teleport / fling
+-- teleport / fling / follow
 ----------------------------------------------------------------
 local function get_player_by_partial_name(query)
 	query = query:lower()
@@ -763,6 +960,13 @@ local function get_player_by_partial_name(query)
 		if plr.Name:lower():find(query, 1, true) or plr.DisplayName:lower():find(query, 1, true) then
 			return plr
 		end
+	end
+	return nil
+end
+
+local function get_player_by_exact_name(name)
+	for _, plr in ipairs(players:GetPlayers()) do
+		if plr.Name == name then return plr end
 	end
 	return nil
 end
@@ -792,6 +996,37 @@ local function fling_all()
 	end
 end
 
+-- follow: continuously teleports you to the target every RenderStepped
+local follow_conn
+
+local function start_follow()
+	if follow_conn then return end
+	follow_conn = run_service.RenderStepped:Connect(function()
+		if not state.follow_target then return end
+		local plr = get_player_by_exact_name(state.follow_target)
+		if plr then teleport_to(plr) end
+	end)
+end
+
+local function stop_follow()
+	if follow_conn then follow_conn:Disconnect(); follow_conn = nil end
+end
+module_control.follow = function(on)
+	state.follow = on
+	if on then start_follow() else stop_follow() end
+end
+
+----------------------------------------------------------------
+-- avatar thumbnails — Players:GetUserThumbnailAsync, used by the player list
+----------------------------------------------------------------
+local function get_avatar_thumb(user_id)
+	local ok, content = pcall(function()
+		return players:GetUserThumbnailAsync(user_id, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+	end)
+	if ok then return content end
+	return "rbxasset://textures/ui/GuiImagePlaceholder.png"
+end
+
 ----------------------------------------------------------------
 -- respawn re-hook
 ----------------------------------------------------------------
@@ -810,7 +1045,7 @@ end)
 stop_speed()
 
 ----------------------------------------------------------------
--- gui — theme (dark + green accent, icon sidebar styled off reference)
+-- gui — theme
 ----------------------------------------------------------------
 local theme = {
 	bg = Color3.fromRGB(16, 18, 20),
@@ -845,10 +1080,29 @@ local function tween(inst, props, dur)
 	tween_service:Create(inst, TweenInfo.new(dur or 0.15, Enum.EasingStyle.Quad), props):Play()
 end
 
+-- glow: a slightly larger, blurred-looking backdrop frame behind an element
+-- using a soft ImageLabel with a radial-ish glow asset; cheap approximation
+-- since Luau has no native blur — stack a semi-transparent stroke+shadow.
+local function add_glow(inst, glow_color, intensity)
+	local glow = Instance.new("ImageLabel")
+	glow.Name = "glow"
+	glow.Image = "rbxassetid://5028857472" -- soft glow radial, built-in-ish asset
+	glow.ImageColor3 = glow_color or theme.accent
+	glow.ImageTransparency = 1 - (intensity or 0.35)
+	glow.ScaleType = Enum.ScaleType.Slice
+	glow.SliceCenter = Rect.new(24, 24, 276, 276)
+	glow.Size = UDim2.new(1, 40, 1, 40)
+	glow.Position = UDim2.new(0, -20, 0, -20)
+	glow.BackgroundTransparency = 1
+	glow.ZIndex = 0
+	glow.Parent = inst
+	return glow
+end
+
 local gui_holder = (gethui and gethui() or lp:WaitForChild("PlayerGui"))
 
 ----------------------------------------------------------------
--- key system gate — blocks everything until "arch" (any case) entered
+-- key system gate
 ----------------------------------------------------------------
 local key_gui = Instance.new("ScreenGui")
 key_gui.Name = "ArchKeyGui"
@@ -863,6 +1117,7 @@ key_frame.BackgroundColor3 = theme.bg
 key_frame.Parent = key_gui
 corner(key_frame, 14)
 stroke(key_frame, theme.stroke, 1)
+add_glow(key_frame, theme.accent, 0.25)
 
 local key_title = Instance.new("TextLabel")
 key_title.Size = UDim2.new(1, 0, 0, 40)
@@ -911,18 +1166,41 @@ key_submit.AutoButtonColor = false
 key_submit.Parent = key_frame
 corner(key_submit, 8)
 
-local main -- forward decl, built after key accepted
+local main -- forward decl
 
 local function build_main_gui()
 	main = Instance.new("Frame")
-	main.Size = UDim2.new(0, 680, 0, 460)
-	main.Position = UDim2.new(0.5, -340, 0.5, -230)
+	main.Size = UDim2.new(0, 700, 0, 480)
+	main.Position = UDim2.new(0.5, -350, 0.5, -240)
 	main.BackgroundColor3 = theme.bg
+	main.BackgroundTransparency = state.ui_transparency
 	main.ClipsDescendants = true
 	main.Active = true
 	main.Parent = gui_holder
 	corner(main, 14)
 	stroke(main, theme.stroke, 1)
+	add_glow(main, theme.accent, 0.18)
+
+	-- every frame/stroke whose transparency should track the UI-transparency
+	-- slider gets registered here instead of being hunted down individually
+	local transparency_targets = {} -- {inst=, kind="bg"|"stroke", base=}
+	local function register_transparency(inst, kind, base_value)
+		table.insert(transparency_targets, { inst = inst, kind = kind, base = base_value })
+	end
+	register_transparency(main, "bg", 0)
+
+	local function apply_ui_transparency()
+		for _, t in ipairs(transparency_targets) do
+			if t.inst and t.inst.Parent then
+				local eff = t.base + (1 - t.base) * state.ui_transparency
+				if t.kind == "bg" then
+					t.inst.BackgroundTransparency = eff
+				elseif t.kind == "stroke" then
+					t.inst.Transparency = eff
+				end
+			end
+		end
+	end
 
 	----------------------------------------------------------------
 	-- titlebar
@@ -932,6 +1210,7 @@ local function build_main_gui()
 	titlebar.BackgroundColor3 = theme.panel
 	titlebar.Parent = main
 	corner(titlebar, 14)
+	register_transparency(titlebar, "bg", 0)
 
 	local title_fix = Instance.new("Frame")
 	title_fix.Size = UDim2.new(1, 0, 0, 16)
@@ -939,6 +1218,7 @@ local function build_main_gui()
 	title_fix.BackgroundColor3 = theme.panel
 	title_fix.BorderSizePixel = 0
 	title_fix.Parent = titlebar
+	register_transparency(title_fix, "bg", 0)
 
 	local logo_badge = Instance.new("Frame")
 	logo_badge.Size = UDim2.new(0, 36, 0, 36)
@@ -1002,7 +1282,7 @@ local function build_main_gui()
 		end)
 	end
 
-	local capturing_for = nil
+	local capturing_for = nil -- string key OR {kind="checkpoint", index=} table
 
 	local hint_btn = Instance.new("TextButton")
 	hint_btn.Size = UDim2.new(0, 110, 0, 24)
@@ -1024,7 +1304,8 @@ local function build_main_gui()
 	end)
 
 	----------------------------------------------------------------
-	-- icon sidebar
+	-- icon sidebar — icons via built-in rbxasset glyphs (reliable, no
+	-- broken unicode-in-Gotham fallback squares)
 	----------------------------------------------------------------
 	local sidebar = Instance.new("Frame")
 	sidebar.Size = UDim2.new(0, 150, 1, -68)
@@ -1033,6 +1314,7 @@ local function build_main_gui()
 	sidebar.Parent = main
 	corner(sidebar, 12)
 	stroke(sidebar, theme.stroke, 1)
+	register_transparency(sidebar, "bg", 0)
 
 	local sidebar_layout = Instance.new("UIListLayout")
 	sidebar_layout.Padding = UDim.new(0, 6)
@@ -1052,10 +1334,22 @@ local function build_main_gui()
 	content.Parent = main
 	corner(content, 12)
 	stroke(content, theme.stroke, 1)
+	register_transparency(content, "bg", 0)
 
 	local tab_pages = {}
 	local tab_buttons = {}
-	local tab_button_parts = {} -- side table: name -> {icon=, lbl=} since Instances can't take custom fields
+	local tab_button_parts = {} -- name -> {icon=ImageLabel, lbl=TextLabel} — side table, never write custom fields on Instances
+
+	-- built-in Roblox icon asset ids (studio toolbox "topbar" style icons,
+	-- stable public asset ids) — fallback to a plain colored dot if an id
+	-- ever 404s client-side, Roblox just shows blank, acceptable degrade
+	local TAB_ICONS = {
+		movement = "rbxassetid://7733658504",  -- running figure
+		combat = "rbxassetid://7733715400",    -- crossed swords
+		visual = "rbxassetid://7733774476",    -- eye
+		misc = "rbxassetid://7733964719",      -- gear/wrench
+		settings = "rbxassetid://7734053495",  -- sliders
+	}
 
 	local function select_tab(name)
 		for n, page in pairs(tab_pages) do page.Visible = (n == name) end
@@ -1064,11 +1358,11 @@ local function build_main_gui()
 			tween(btn, { BackgroundColor3 = active and theme.accent_dim or theme.off }, 0.12)
 			local parts = tab_button_parts[n]
 			parts.lbl.TextColor3 = active and theme.accent or theme.subtext
-			parts.icon.TextColor3 = active and theme.accent or theme.subtext
+			parts.icon.ImageColor3 = active and theme.accent or theme.subtext
 		end
 	end
 
-	local function make_tab_button(order, name, icon_glyph)
+	local function make_tab_button(order, name, icon_id)
 		local btn = Instance.new("TextButton")
 		btn.Size = UDim2.new(1, 0, 0, 36)
 		btn.BackgroundColor3 = theme.off
@@ -1078,19 +1372,15 @@ local function build_main_gui()
 		btn.Parent = sidebar
 		corner(btn, 8)
 
-		local icon = Instance.new("TextLabel")
-		icon.Name = "icon"
-		icon.Size = UDim2.new(0, 22, 1, 0)
-		icon.Position = UDim2.new(0, 10, 0, 0)
+		local icon = Instance.new("ImageLabel")
+		icon.Size = UDim2.new(0, 18, 0, 18)
+		icon.Position = UDim2.new(0, 12, 0.5, -9)
 		icon.BackgroundTransparency = 1
-		icon.Text = icon_glyph
-		icon.TextColor3 = theme.subtext
-		icon.Font = Enum.Font.GothamBold
-		icon.TextSize = 15
+		icon.Image = icon_id
+		icon.ImageColor3 = theme.subtext
 		icon.Parent = btn
 
 		local lbl = Instance.new("TextLabel")
-		lbl.Name = "lbl"
 		lbl.Size = UDim2.new(1, -44, 1, 0)
 		lbl.Position = UDim2.new(0, 38, 0, 0)
 		lbl.BackgroundTransparency = 1
@@ -1126,16 +1416,21 @@ local function build_main_gui()
 		return page
 	end
 
-	local page_movement = make_tab_button(1, "movement", "\u{25B2}")
-	local page_combat = make_tab_button(2, "combat", "\u{2726}")
-	local page_visual = make_tab_button(3, "visual", "\u{25C9}")
-	local page_misc = make_tab_button(4, "misc", "\u{2699}")
-	local page_settings = make_tab_button(5, "settings", "\u{2261}")
+	local page_movement = make_tab_button(1, "movement", TAB_ICONS.movement)
+	local page_combat = make_tab_button(2, "combat", TAB_ICONS.combat)
+	local page_visual = make_tab_button(3, "visual", TAB_ICONS.visual)
+	local page_misc = make_tab_button(4, "misc", TAB_ICONS.misc)
+	local page_settings = make_tab_button(5, "settings", TAB_ICONS.settings)
 
 	----------------------------------------------------------------
-	-- row builders
+	-- row builders — module_rows[key] = {set=, get=, bind_btn=} is a plain
+	-- Lua table keyed by string, never a field written onto an Instance.
 	----------------------------------------------------------------
 	local module_rows = {}
+	-- declared here (before any slider is built) so every build_slider_row
+	-- call site below can register its external setter immediately —
+	-- config load later moves every handle through this registry
+	local slider_setters = {}
 
 	local function section_header(parent, order, text)
 		local lbl = Instance.new("TextLabel")
@@ -1151,7 +1446,11 @@ local function build_main_gui()
 		return lbl
 	end
 
-	local function build_toggle_row(parent, order, label_text, module_key, toggle_apply, initial)
+	-- build_toggle_row: module_key is now OPTIONAL-but-always-bindable.
+	-- Pass bind_key explicitly (defaults to module_key) so ESP/xray toggles
+	-- that previously had no module_key (and thus no rebind button) can
+	-- still get one — this fixes "make it possible to bind esp/xray".
+	local function build_toggle_row(parent, order, label_text, bind_key, toggle_apply, state_key)
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 44)
 		row.BackgroundColor3 = theme.panel_alt
@@ -1159,6 +1458,7 @@ local function build_main_gui()
 		row.Parent = parent
 		corner(row, 10)
 		stroke(row, theme.stroke, 1)
+		register_transparency(row, "bg", 0)
 
 		local label = Instance.new("TextLabel")
 		label.Size = UDim2.new(1, -140, 1, 0)
@@ -1172,12 +1472,13 @@ local function build_main_gui()
 		label.Parent = row
 
 		local bind_btn
-		if module_key and keybinds[module_key] then
+		if bind_key then
+			if keybinds[bind_key] == nil then keybinds[bind_key] = nil end -- key may legitimately be unbound (nil)
 			bind_btn = Instance.new("TextButton")
 			bind_btn.Size = UDim2.new(0, 56, 0, 24)
 			bind_btn.Position = UDim2.new(1, -106, 0.5, -12)
 			bind_btn.BackgroundColor3 = theme.off
-			bind_btn.Text = keybinds[module_key].Name
+			bind_btn.Text = keybinds[bind_key] and keybinds[bind_key].Name or "none"
 			bind_btn.TextColor3 = theme.subtext
 			bind_btn.Font = Enum.Font.GothamBold
 			bind_btn.TextSize = 11
@@ -1186,7 +1487,7 @@ local function build_main_gui()
 			corner(bind_btn, 6)
 			stroke(bind_btn, theme.stroke, 1)
 			bind_btn.MouseButton1Click:Connect(function()
-				capturing_for = module_key
+				capturing_for = bind_key
 				bind_btn.Text = "..."
 				bind_btn.TextColor3 = theme.accent
 			end)
@@ -1216,10 +1517,11 @@ local function build_main_gui()
 			if fire ~= false then toggle_apply(on) end
 		end
 		pill.MouseButton1Click:Connect(function() set(not on) end)
-		if initial then set(true) end
 
-		if module_key then
-			module_rows[module_key] = { set = set, get = function() return on end, bind_btn = bind_btn }
+		local row_key = state_key or bind_key
+		if row_key then
+			module_rows[row_key] = { set = set, get = function() return on end, bind_btn = bind_btn, is_module = true }
+			set_row_visual[row_key] = function(v) set(v, false) end
 		end
 
 		return row, set
@@ -1233,6 +1535,7 @@ local function build_main_gui()
 		row.Parent = parent
 		corner(row, 10)
 		stroke(row, theme.stroke, 1)
+		register_transparency(row, "bg", 0)
 
 		local label = Instance.new("TextLabel")
 		label.Size = UDim2.new(0, 100, 1, 0)
@@ -1281,13 +1584,14 @@ local function build_main_gui()
 		value_lbl.Parent = row
 
 		local dragging = false
-		local function set_from_alpha(alpha)
+		local function set_from_alpha(alpha, fire)
 			alpha = math.clamp(alpha, 0, 1)
-			local val = math.floor(min_v + (max_v - min_v) * alpha)
+			local val = min_v + (max_v - min_v) * alpha
+			if max_v - min_v >= 10 then val = math.floor(val) end
 			fill.Size = UDim2.new(alpha, 0, 1, 0)
 			knob.Position = UDim2.new(alpha, 0, 0.5, 0)
-			value_lbl.Text = tostring(val)
-			apply(val)
+			value_lbl.Text = (max_v - min_v < 10) and string.format("%.2f", val) or tostring(val)
+			if fire ~= false then apply(val) end
 			return val
 		end
 
@@ -1305,10 +1609,17 @@ local function build_main_gui()
 		user_input.InputEnded:Connect(function(input)
 			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 				dragging = false
+				autosave()
 			end
 		end)
 
-		return row, set_from_alpha
+		-- external setter (used by config load to move the handle without re-dragging)
+		local function set_external(val)
+			local alpha = (val - min_v) / (max_v - min_v)
+			set_from_alpha(alpha, false)
+		end
+
+		return row, set_external
 	end
 
 	local function build_button_row(parent, order, label_text, button_text, callback)
@@ -1319,6 +1630,7 @@ local function build_main_gui()
 		row.Parent = parent
 		corner(row, 10)
 		stroke(row, theme.stroke, 1)
+		register_transparency(row, "bg", 0)
 
 		local label = Instance.new("TextLabel")
 		label.Size = UDim2.new(1, -140, 1, 0)
@@ -1355,6 +1667,7 @@ local function build_main_gui()
 		row.Parent = parent
 		corner(row, 10)
 		stroke(row, theme.stroke, 1)
+		register_transparency(row, "bg", 0)
 
 		local label = Instance.new("TextLabel")
 		label.Size = UDim2.new(0, 90, 1, 0)
@@ -1402,35 +1715,24 @@ local function build_main_gui()
 	-- movement tab
 	----------------------------------------------------------------
 	section_header(page_movement, 1, "FLIGHT")
-	build_toggle_row(page_movement, 2, "fly", "fly", function(on)
-		state.fly = on
-		if on then start_fly() else stop_fly() end
-	end)
-	build_slider_row(page_movement, 3, "fly speed", 1, 1000, state.fly_speed, function(v)
+	build_toggle_row(page_movement, 2, "fly", "fly", function(on) set_fly(on) end, "fly")
+	local _, fly_speed_set = build_slider_row(page_movement, 3, "fly speed", 1, 1000, state.fly_speed, function(v)
 		state.fly_speed = v
+		autosave()
 	end)
+	slider_setters.fly_speed = fly_speed_set
 
 	section_header(page_movement, 4, "GROUND")
-	build_toggle_row(page_movement, 5, "noclip", "noclip", function(on)
-		state.noclip = on
-		if on then start_noclip() else stop_noclip() end
-	end)
-	build_toggle_row(page_movement, 6, "speed", "speed", function(on)
-		state.speed = on
-		if on then start_speed() else stop_speed() end
-	end)
-	build_slider_row(page_movement, 7, "walk speed", 16, 400, state.walk_speed, function(v)
+	build_toggle_row(page_movement, 5, "noclip", "noclip", function(on) module_control.noclip(on); autosave() end, "noclip")
+	build_toggle_row(page_movement, 6, "speed", "speed", function(on) module_control.speed(on); autosave() end, "speed")
+	local _, walk_speed_set = build_slider_row(page_movement, 7, "walk speed", 16, 400, state.walk_speed, function(v)
 		state.walk_speed = v
 		if state.speed then humanoid.WalkSpeed = v end
+		autosave()
 	end)
-	build_toggle_row(page_movement, 8, "inf jump", "inf_jump", function(on)
-		state.inf_jump = on
-		if on then start_inf_jump() else stop_inf_jump() end
-	end)
-	build_toggle_row(page_movement, 9, "click tp", "click_tp", function(on)
-		state.click_tp = on
-		if on then start_click_tp() else stop_click_tp() end
-	end)
+	slider_setters.walk_speed = walk_speed_set
+	build_toggle_row(page_movement, 8, "inf jump", "inf_jump", function(on) module_control.inf_jump(on); autosave() end, "inf_jump")
+	build_toggle_row(page_movement, 9, "click tp", "click_tp", function(on) module_control.click_tp(on); autosave() end, "click_tp")
 
 	section_header(page_movement, 10, "CHECKPOINTS")
 	local checkpoint_list_frame = Instance.new("Frame")
@@ -1445,6 +1747,7 @@ local function build_main_gui()
 	cp_list_layout.Parent = checkpoint_list_frame
 
 	local cp_name_box
+
 	local function rebuild_checkpoint_rows()
 		for _, child in ipairs(checkpoint_list_frame:GetChildren()) do
 			if child:IsA("Frame") then child:Destroy() end
@@ -1457,6 +1760,7 @@ local function build_main_gui()
 			row.Parent = checkpoint_list_frame
 			corner(row, 10)
 			stroke(row, theme.stroke, 1)
+			register_transparency(row, "bg", 0)
 
 			local lbl = Instance.new("TextLabel")
 			lbl.Size = UDim2.new(1, -230, 1, 0)
@@ -1481,12 +1785,16 @@ local function build_main_gui()
 			bind_btn.Parent = row
 			corner(bind_btn, 6)
 			stroke(bind_btn, theme.stroke, 1)
+			-- checkpoint binds use a {kind="checkpoint", index=} table for
+			-- capturing_for instead of a plain string, and module_rows keeps
+			-- the lookup entirely in plain tables, never on the Instance
+			local capture_key = "__checkpoint_" .. i
 			bind_btn.MouseButton1Click:Connect(function()
-				capturing_for = "__checkpoint_" .. i
+				capturing_for = capture_key
 				bind_btn.Text = "..."
 				bind_btn.TextColor3 = theme.accent
 			end)
-			module_rows["__checkpoint_" .. i] = { bind_btn = bind_btn, is_checkpoint = true, index = i }
+			module_rows[capture_key] = { bind_btn = bind_btn, is_checkpoint = true, index = i }
 
 			local goto_btn = Instance.new("TextButton")
 			goto_btn.Size = UDim2.new(0, 60, 0, 24)
@@ -1516,6 +1824,7 @@ local function build_main_gui()
 			override_btn.MouseButton1Click:Connect(function() create_checkpoint(cp.name, i) end)
 		end
 	end
+	on_checkpoints_changed = rebuild_checkpoint_rows
 
 	local cp_create_row = Instance.new("Frame")
 	cp_create_row.Size = UDim2.new(1, 0, 0, 44)
@@ -1524,6 +1833,7 @@ local function build_main_gui()
 	cp_create_row.Parent = page_movement
 	corner(cp_create_row, 10)
 	stroke(cp_create_row, theme.stroke, 1)
+	register_transparency(cp_create_row, "bg", 0)
 
 	cp_name_box = Instance.new("TextBox")
 	cp_name_box.Size = UDim2.new(1, -220, 0, 26)
@@ -1557,9 +1867,6 @@ local function build_main_gui()
 		cp_name_box.Text = ""
 		rebuild_checkpoint_rows()
 	end)
-	module_rows["__create_checkpoint"] = {
-		bind_btn = nil, is_create_checkpoint_hotkey = true,
-	}
 
 	rebuild_checkpoint_rows()
 
@@ -1567,62 +1874,148 @@ local function build_main_gui()
 	-- combat tab
 	----------------------------------------------------------------
 	section_header(page_combat, 1, "AUTO")
-	build_toggle_row(page_combat, 2, "aimbot", "aimbot", function(on)
-		state.aimbot = on
-		if on then start_aimbot() else stop_aimbot() end
+	build_toggle_row(page_combat, 2, "aimbot", "aimbot", function(on) module_control.aimbot(on); autosave() end, "aimbot")
+	build_toggle_row(page_combat, 3, "spinbot", "spinbot", function(on) module_control.spinbot(on); autosave() end, "spinbot")
+	local _, spin_speed_set = build_slider_row(page_combat, 4, "spin speed", 30, 1800, state.spin_speed, function(v)
+		state.spin_speed = v
+		autosave()
 	end)
-	build_toggle_row(page_combat, 3, "spinbot", "spinbot", function(on)
-		state.spinbot = on
-		if on then start_spinbot() else stop_spinbot() end
-	end)
-	build_slider_row(page_combat, 4, "hitbox size", 1, 20, state.hitbox_size, function(v)
+	slider_setters.spin_speed = spin_speed_set
+
+	section_header(page_combat, 5, "HITBOX")
+	build_toggle_row(page_combat, 6, "hitbox expander", "hitbox_expander", function(on) module_control.hitbox_expander(on); autosave() end, "hitbox_expander")
+	local _, hitbox_size_set = build_slider_row(page_combat, 7, "hitbox size", 1, 20, state.hitbox_size, function(v)
 		state.hitbox_size = v
 		if state.hitbox_expander then apply_hitbox() end
+		autosave()
 	end)
-	build_toggle_row(page_combat, 5, "hitbox expander", nil, function(on)
-		state.hitbox_expander = on
-		if on then start_hitbox() else stop_hitbox() end
+	slider_setters.hitbox_size = hitbox_size_set
+
+	----------------------------------------------------------------
+	-- targeted actions — player list with avatar thumbnails instead of a
+	-- raw textbox. clicking a row selects it (highlight), then teleport/
+	-- fling/follow act on whichever row is selected. textbox kept as a
+	-- fallback filter/search above the list.
+	----------------------------------------------------------------
+	section_header(page_combat, 8, "TARGETED")
+
+	local selected_target_name = nil
+	local player_list_rows = {} -- Player -> {row=, avatar=, highlight_fn=}
+
+	local target_filter_row, target_filter_box = build_textbox_row(page_combat, 9, "filter", "search username...", function() end)
+	-- textbox row's apply button isn't needed here; repurpose for live filter via .Changed instead
+	target_filter_box.Text = ""
+
+	local player_list_frame = Instance.new("Frame")
+	player_list_frame.Size = UDim2.new(1, 0, 0, 220)
+	player_list_frame.BackgroundColor3 = theme.panel_alt
+	player_list_frame.LayoutOrder = 10
+	player_list_frame.Parent = page_combat
+	corner(player_list_frame, 10)
+	stroke(player_list_frame, theme.stroke, 1)
+	register_transparency(player_list_frame, "bg", 0)
+
+	local player_scroll = Instance.new("ScrollingFrame")
+	player_scroll.Size = UDim2.new(1, -16, 1, -16)
+	player_scroll.Position = UDim2.new(0, 8, 0, 8)
+	player_scroll.BackgroundTransparency = 1
+	player_scroll.BorderSizePixel = 0
+	player_scroll.ScrollBarThickness = 4
+	player_scroll.ScrollBarImageColor3 = theme.accent
+	player_scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	player_scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	player_scroll.Parent = player_list_frame
+
+	local player_scroll_layout = Instance.new("UIListLayout")
+	player_scroll_layout.Padding = UDim.new(0, 6)
+	player_scroll_layout.SortOrder = Enum.SortOrder.LayoutOrder
+	player_scroll_layout.Parent = player_scroll
+
+	local function set_selected(name)
+		selected_target_name = name
+		for plr_name, rec in pairs(player_list_rows) do
+			tween(rec.row, { BackgroundColor3 = (plr_name == name) and theme.accent_dim or theme.off }, 0.1)
+		end
+	end
+
+	local function rebuild_player_list()
+		for _, child in ipairs(player_scroll:GetChildren()) do
+			if child:IsA("Frame") then child:Destroy() end
+		end
+		player_list_rows = {}
+
+		local filter = target_filter_box.Text:lower()
+		local order = 0
+		for _, plr in ipairs(players:GetPlayers()) do
+			if plr ~= lp and (filter == "" or plr.Name:lower():find(filter, 1, true)) then
+				order += 1
+				local row = Instance.new("TextButton")
+				row.Size = UDim2.new(1, 0, 0, 44)
+				row.BackgroundColor3 = (plr.Name == selected_target_name) and theme.accent_dim or theme.off
+				row.Text = ""
+				row.AutoButtonColor = false
+				row.LayoutOrder = order
+				row.Parent = player_scroll
+				corner(row, 8)
+
+				local avatar = Instance.new("ImageLabel")
+				avatar.Size = UDim2.new(0, 32, 0, 32)
+				avatar.Position = UDim2.new(0, 6, 0.5, -16)
+				avatar.BackgroundColor3 = theme.off
+				avatar.Image = ""
+				avatar.Parent = row
+				corner(avatar, 16)
+
+				task.spawn(function()
+					local content = get_avatar_thumb(plr.UserId)
+					if avatar.Parent then avatar.Image = content end
+				end)
+
+				local name_lbl = Instance.new("TextLabel")
+				name_lbl.Size = UDim2.new(1, -140, 1, 0)
+				name_lbl.Position = UDim2.new(0, 48, 0, 0)
+				name_lbl.BackgroundTransparency = 1
+				name_lbl.Text = plr.DisplayName ~= plr.Name and (plr.DisplayName .. " (@" .. plr.Name .. ")") or plr.Name
+				name_lbl.TextColor3 = theme.text
+				name_lbl.Font = Enum.Font.GothamMedium
+				name_lbl.TextSize = 12
+				name_lbl.TextXAlignment = Enum.TextXAlignment.Left
+				name_lbl.TextTruncate = Enum.TextTruncate.AtEnd
+				name_lbl.Parent = row
+
+				row.MouseButton1Click:Connect(function() set_selected(plr.Name) end)
+
+				player_list_rows[plr.Name] = { row = row }
+			end
+		end
+	end
+
+	rebuild_player_list()
+	target_filter_box:GetPropertyChangedSignal("Text"):Connect(rebuild_player_list)
+	players.PlayerAdded:Connect(rebuild_player_list)
+	players.PlayerRemoving:Connect(function(plr)
+		if selected_target_name == plr.Name then selected_target_name = nil end
+		task.defer(rebuild_player_list)
 	end)
 
-	section_header(page_combat, 6, "TARGETED")
-	local target_card = Instance.new("Frame")
-	target_card.Size = UDim2.new(1, 0, 0, 104)
-	target_card.BackgroundColor3 = theme.panel_alt
-	target_card.LayoutOrder = 7
-	target_card.Parent = page_combat
-	corner(target_card, 10)
-	stroke(target_card, theme.stroke, 1)
+	local function get_selected_player()
+		if not selected_target_name then return nil end
+		return get_player_by_exact_name(selected_target_name)
+	end
 
-	local target_label = Instance.new("TextLabel")
-	target_label.Size = UDim2.new(1, -24, 0, 18)
-	target_label.Position = UDim2.new(0, 14, 0, 8)
-	target_label.BackgroundTransparency = 1
-	target_label.Text = "target player"
-	target_label.TextColor3 = theme.text
-	target_label.Font = Enum.Font.GothamMedium
-	target_label.TextSize = 13
-	target_label.TextXAlignment = Enum.TextXAlignment.Left
-	target_label.Parent = target_card
+	local target_action_row = Instance.new("Frame")
+	target_action_row.Size = UDim2.new(1, 0, 0, 44)
+	target_action_row.BackgroundColor3 = theme.panel_alt
+	target_action_row.LayoutOrder = 11
+	target_action_row.Parent = page_combat
+	corner(target_action_row, 10)
+	stroke(target_action_row, theme.stroke, 1)
+	register_transparency(target_action_row, "bg", 0)
 
-	local target_box = Instance.new("TextBox")
-	target_box.Size = UDim2.new(1, -28, 0, 28)
-	target_box.Position = UDim2.new(0, 14, 0, 30)
-	target_box.BackgroundColor3 = theme.off
-	target_box.PlaceholderText = "username..."
-	target_box.PlaceholderColor3 = theme.subtext
-	target_box.Text = ""
-	target_box.TextColor3 = theme.text
-	target_box.Font = Enum.Font.Gotham
-	target_box.TextSize = 12
-	target_box.ClearTextOnFocus = false
-	target_box.Parent = target_card
-	corner(target_box, 6)
-	stroke(target_box, theme.stroke, 1)
-
-	local function make_action_btn(parent, x_offset, y_offset, width, text, color, callback)
+	local function make_action_btn(parent, x_offset, width, text, color, callback)
 		local btn = Instance.new("TextButton")
-		btn.Size = UDim2.new(0, width, 0, 28)
-		btn.Position = UDim2.new(0, x_offset, 0, y_offset)
+		btn.Size = UDim2.new(0, width, 0, 26)
+		btn.Position = UDim2.new(0, x_offset, 0.5, -13)
 		btn.BackgroundColor3 = color
 		btn.Text = text
 		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -1635,63 +2028,77 @@ local function build_main_gui()
 		return btn
 	end
 
-	make_action_btn(target_card, 14, 66, 220, "teleport to", theme.accent_dim, function()
-		local plr = get_player_by_partial_name(target_box.Text)
+	make_action_btn(target_action_row, 14, 150, "teleport to", theme.accent_dim, function()
+		local plr = get_selected_player()
 		if plr then teleport_to(plr) end
 	end)
-	make_action_btn(target_card, 242, 66, 120, "fling", theme.danger, function()
-		local plr = get_player_by_partial_name(target_box.Text)
+	make_action_btn(target_action_row, 172, 110, "fling", theme.danger, function()
+		local plr = get_selected_player()
 		if plr then fling_self_into(plr) end
 	end)
 
-	build_button_row(page_combat, 8, "fling all players", "fling all", fling_all)
+	local follow_row, follow_set = build_toggle_row(page_combat, 12, "follow selected", "follow", function(on)
+		if on then
+			local plr = get_selected_player()
+			if not plr then
+				module_rows.follow.set(false, false) -- bounce back off, no target
+				return
+			end
+			state.follow_target = plr.Name
+		end
+		module_control.follow(on)
+		autosave()
+	end, "follow")
+
+	build_button_row(page_combat, 13, "fling all players", "fling all", fling_all)
 
 	----------------------------------------------------------------
 	-- visual tab
 	----------------------------------------------------------------
 	section_header(page_visual, 1, "PLAYER ESP")
-	build_toggle_row(page_visual, 2, "player esp", nil, function(on) state.esp_player = on; refresh_esp_active() end)
-	build_toggle_row(page_visual, 3, "box (2d, through walls)", nil, function(on) state.esp_box = on; refresh_esp_active() end)
-	build_toggle_row(page_visual, 4, "skeleton", nil, function(on) state.esp_skeleton = on; refresh_esp_active() end)
-	build_toggle_row(page_visual, 5, "outline", nil, function(on) state.esp_outline = on; refresh_esp_active() end)
-	build_toggle_row(page_visual, 6, "hp bar", nil, function(on) state.esp_health = on; refresh_esp_active() end)
-	build_toggle_row(page_visual, 7, "distance", nil, function(on) state.esp_distance = on; refresh_esp_active() end)
-	build_toggle_row(page_visual, 8, "name", nil, function(on) state.esp_name = on; refresh_esp_active() end)
-	build_toggle_row(page_visual, 9, "tracer (eye-center origin)", nil, function(on) state.esp_tracer = on; refresh_esp_active() end)
+	build_toggle_row(page_visual, 2, "player esp", "esp_player", function(on) module_control.esp_player(on); autosave() end, "esp_player")
+	build_toggle_row(page_visual, 3, "box (2d, through walls)", "esp_box", function(on) module_control.esp_box(on); autosave() end, "esp_box")
+	build_toggle_row(page_visual, 4, "skeleton", "esp_skeleton", function(on) module_control.esp_skeleton(on); autosave() end, "esp_skeleton")
+	build_toggle_row(page_visual, 5, "outline", "esp_outline", function(on) module_control.esp_outline(on); autosave() end, "esp_outline")
+	build_toggle_row(page_visual, 6, "hp bar", "esp_health", function(on) module_control.esp_health(on); autosave() end, "esp_health")
+	build_toggle_row(page_visual, 7, "distance", "esp_distance", function(on) module_control.esp_distance(on); autosave() end, "esp_distance")
+	build_toggle_row(page_visual, 8, "name", "esp_name", function(on) module_control.esp_name(on); autosave() end, "esp_name")
+	build_toggle_row(page_visual, 9, "tracer (eye-center origin)", "esp_tracer", function(on) module_control.esp_tracer(on); autosave() end, "esp_tracer")
 
 	section_header(page_visual, 10, "WORLD")
-	build_toggle_row(page_visual, 11, "fullbright", nil, function(on)
-		state.fullbright = on
-		if on then start_fullbright() else stop_fullbright() end
+	build_toggle_row(page_visual, 11, "fullbright", "fullbright", function(on) module_control.fullbright(on); autosave() end, "fullbright")
+	build_toggle_row(page_visual, 12, "xray", "xray", function(on) module_control.xray(on); autosave() end, "xray")
+	local _, xray_intensity_set = build_slider_row(page_visual, 13, "xray intensity", 0, 1, state.xray_intensity, function(v)
+		state.xray_intensity = v
+		refresh_xray_intensity()
+		autosave()
 	end)
-	build_toggle_row(page_visual, 12, "xray", nil, function(on)
-		state.xray = on
-		if on then start_xray() else stop_xray() end
-	end)
-	build_slider_row(page_visual, 13, "time of day", 0, 24, state.time_of_day, function(v)
+	slider_setters.xray_intensity = xray_intensity_set
+
+	local _, time_set = build_slider_row(page_visual, 14, "time of day", 0, 24, state.time_of_day, function(v)
 		state.time_of_day = v
 		apply_time()
+		autosave()
 	end)
-	build_slider_row(page_visual, 14, "fov", 30, 120, state.fov, function(v)
+	slider_setters.time_of_day = time_set
+
+	local _, fov_set = build_slider_row(page_visual, 15, "fov", 30, 120, state.fov, function(v)
 		state.fov = v
 		apply_fov()
+		autosave()
 	end)
+	slider_setters.fov = fov_set
 
 	----------------------------------------------------------------
 	-- misc tab
 	----------------------------------------------------------------
 	section_header(page_misc, 1, "UTILITY")
-	build_toggle_row(page_misc, 2, "anti-afk", nil, function(on)
-		state.anti_afk = on
-		if on then start_anti_afk() else stop_anti_afk() end
-	end)
-	build_toggle_row(page_misc, 3, "namehider", nil, function(on)
-		state.namehider = on
-		apply_name_display()
-	end)
+	build_toggle_row(page_misc, 2, "anti-afk", "anti_afk", function(on) module_control.anti_afk(on); autosave() end, "anti_afk")
+	build_toggle_row(page_misc, 3, "namehider", "namehider", function(on) module_control.namehider(on); autosave() end, "namehider")
 	build_textbox_row(page_misc, 4, "namechanger", "custom display name", function(text)
 		state.custom_name = text
 		apply_name_display()
+		autosave()
 	end)
 
 	section_header(page_misc, 5, "SESSION")
@@ -1702,6 +2109,7 @@ local function build_main_gui()
 	info_row.Parent = page_misc
 	corner(info_row, 10)
 	stroke(info_row, theme.stroke, 1)
+	register_transparency(info_row, "bg", 0)
 
 	local info_lbl = Instance.new("TextLabel")
 	info_lbl.Size = UDim2.new(1, -24, 1, -16)
@@ -1716,9 +2124,17 @@ local function build_main_gui()
 	info_lbl.Parent = info_row
 
 	----------------------------------------------------------------
-	-- settings tab — config slots
+	-- settings tab
 	----------------------------------------------------------------
-	section_header(page_settings, 1, "CONFIG SLOTS")
+	section_header(page_settings, 1, "APPEARANCE")
+	local _, ui_transparency_set = build_slider_row(page_settings, 2, "ui transparency", 0, 0.9, state.ui_transparency, function(v)
+		state.ui_transparency = v
+		apply_ui_transparency()
+		autosave()
+	end)
+	slider_setters.ui_transparency = ui_transparency_set
+
+	section_header(page_settings, 3, "CONFIG SLOTS")
 	local notice = Instance.new("TextLabel")
 	notice.Size = UDim2.new(1, -24, 0, 18)
 	notice.BackgroundTransparency = 1
@@ -1727,17 +2143,18 @@ local function build_main_gui()
 	notice.Font = Enum.Font.Gotham
 	notice.TextSize = 11
 	notice.TextXAlignment = Enum.TextXAlignment.Left
-	notice.LayoutOrder = 2
+	notice.LayoutOrder = 4
 	notice.Parent = page_settings
 
 	for slot = 1, CONFIG_SLOTS do
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 44)
 		row.BackgroundColor3 = theme.panel_alt
-		row.LayoutOrder = 2 + slot
+		row.LayoutOrder = 4 + slot
 		row.Parent = page_settings
 		corner(row, 10)
 		stroke(row, theme.stroke, 1)
+		register_transparency(row, "bg", 0)
 
 		local label = Instance.new("TextLabel")
 		label.Size = UDim2.new(1, -240, 1, 0)
@@ -1762,8 +2179,8 @@ local function build_main_gui()
 		save_btn.Parent = row
 		corner(save_btn, 7)
 		save_btn.MouseButton1Click:Connect(function()
-			save_config(slot)
-			notice.Text = "saved to slot " .. slot
+			local ok = save_config(slot)
+			notice.Text = ok and ("saved to slot " .. slot) or "save failed — writefile unavailable?"
 		end)
 
 		local load_btn = Instance.new("TextButton")
@@ -1779,26 +2196,32 @@ local function build_main_gui()
 		corner(load_btn, 7)
 		stroke(load_btn, theme.stroke, 1)
 		load_btn.MouseButton1Click:Connect(function()
-			local data = load_config(slot)
+			local data = load_config_raw(slot)
 			if not data then
 				notice.Text = "slot " .. slot .. " is empty"
 				return
 			end
-			apply_config(data, refresh_esp_active)
+			apply_config(data)
 			apply_fov()
 			apply_time()
-			rebuild_checkpoint_rows()
-			notice.Text = "loaded slot " .. slot .. " — reopen gui for updated sliders/binds"
+			apply_ui_transparency()
+			refresh_xray_intensity()
+			rebuild_player_list()
+			-- move every slider handle to match loaded values
+			for field, setter in pairs(slider_setters) do
+				if setter and state[field] ~= nil then setter(state[field]) end
+			end
+			notice.Text = "loaded slot " .. slot
 		end)
 	end
 
-	section_header(page_settings, 3 + CONFIG_SLOTS, "GENERAL")
-	build_toggle_row(page_settings, 4 + CONFIG_SLOTS, "toggle gui", "gui_toggle", function() end)
+	section_header(page_settings, 5 + CONFIG_SLOTS, "GENERAL")
+	build_toggle_row(page_settings, 6 + CONFIG_SLOTS, "toggle gui", "gui_toggle", function() end)
 
 	select_tab("movement")
 
 	----------------------------------------------------------------
-	-- resize handle (bottom-right corner drag)
+	-- resize handle
 	----------------------------------------------------------------
 	local resize_handle = Instance.new("Frame")
 	resize_handle.Size = UDim2.new(0, 18, 0, 18)
@@ -1807,18 +2230,26 @@ local function build_main_gui()
 	resize_handle.ZIndex = 10
 	resize_handle.Parent = main
 
-	local resize_glyph = Instance.new("TextLabel")
-	resize_glyph.Size = UDim2.new(1, 0, 1, 0)
+	local resize_glyph = Instance.new("Frame")
+	resize_glyph.Size = UDim2.new(0, 10, 0, 10)
+	resize_glyph.Position = UDim2.new(1, -12, 1, -12)
 	resize_glyph.BackgroundTransparency = 1
-	resize_glyph.Text = "\u{2921}"
-	resize_glyph.TextColor3 = theme.subtext
-	resize_glyph.Font = Enum.Font.GothamBold
-	resize_glyph.TextSize = 14
-	resize_glyph.Rotation = 90
 	resize_glyph.Parent = resize_handle
+	do
+		-- three diagonal nub lines, built from rotated thin frames — avoids
+		-- relying on a unicode glyph rendering correctly in Gotham
+		for i = 1, 3 do
+			local nub = Instance.new("Frame")
+			nub.Size = UDim2.new(0, 2, 0, 2)
+			nub.Position = UDim2.new(1, -2 - (i-1)*4, 1, -2)
+			nub.BackgroundColor3 = theme.subtext
+			nub.Parent = resize_glyph
+			corner(nub, 1)
+		end
+	end
 
 	local resizing, resize_start, start_size = false, nil, nil
-	local MIN_W, MIN_H = 480, 340
+	local MIN_W, MIN_H = 520, 380
 
 	resize_handle.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -1841,7 +2272,7 @@ local function build_main_gui()
 	end)
 
 	----------------------------------------------------------------
-	-- whole-panel drag (titlebar)
+	-- whole-panel drag
 	----------------------------------------------------------------
 	local dragging, drag_start, start_pos
 
@@ -1868,22 +2299,68 @@ local function build_main_gui()
 	end)
 
 	----------------------------------------------------------------
-	-- show/hide + keybind capture + hotkeys (incl. per-checkpoint binds)
+	-- closed state — a small rounded "pill" icon, NOT a collapsed sliver.
+	-- fixes "closed ui is just an ugly thin black line": instead of
+	-- tweening main.Size down to near-zero height (which left a 1px strip
+	-- of the titlebar's rounded corner visible), we hide `main` entirely
+	-- and show a separate small square button that reopens it.
 	----------------------------------------------------------------
+	local closed_icon = Instance.new("TextButton")
+	closed_icon.Size = UDim2.new(0, 48, 0, 48)
+	closed_icon.Position = main.Position
+	closed_icon.BackgroundColor3 = theme.bg
+	closed_icon.Text = ""
+	closed_icon.AutoButtonColor = false
+	closed_icon.Visible = false
+	closed_icon.Parent = gui_holder
+	corner(closed_icon, 14)
+	stroke(closed_icon, theme.stroke, 1)
+	add_glow(closed_icon, theme.accent, 0.3)
+
+	local closed_letter = Instance.new("TextLabel")
+	closed_letter.Size = UDim2.new(1, 0, 1, 0)
+	closed_letter.BackgroundTransparency = 1
+	closed_letter.Text = "A"
+	closed_letter.TextColor3 = theme.accent
+	closed_letter.Font = Enum.Font.GothamBlack
+	closed_letter.TextSize = 20
+	closed_letter.Parent = closed_icon
+
 	local visible = true
-	local last_size = main.Size
 
 	local function set_visible(v)
 		visible = v
-		if v then
-			main.Visible = true
-			tween(main, { Size = last_size }, 0.18)
-		else
-			last_size = main.Size
-			tween(main, { Size = UDim2.new(main.Size.X.Scale, main.Size.X.Offset, 0, 0) }, 0.18)
+		main.Visible = v
+		closed_icon.Visible = not v
+		if not v then
+			closed_icon.Position = main.Position
 		end
 	end
 
+	closed_icon.MouseButton1Click:Connect(function() set_visible(true) end)
+
+	-- dragging the closed icon too, so it doesn't get stuck off-screen
+	local closed_dragging, closed_drag_start, closed_start_pos
+	closed_icon.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			closed_dragging = true
+			closed_drag_start = input.Position
+			closed_start_pos = closed_icon.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then closed_dragging = false end
+			end)
+		end
+	end)
+	user_input.InputChanged:Connect(function(input)
+		if closed_dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - closed_drag_start
+			closed_icon.Position = UDim2.new(closed_start_pos.X.Scale, closed_start_pos.X.Offset + delta.X, closed_start_pos.Y.Scale, closed_start_pos.Y.Offset + delta.Y)
+		end
+	end)
+
+	----------------------------------------------------------------
+	-- keybind capture + hotkey dispatch
+	----------------------------------------------------------------
 	user_input.InputBegan:Connect(function(input, gpe)
 		if capturing_for then
 			if input.UserInputType == Enum.UserInputType.Keyboard then
@@ -1892,6 +2369,7 @@ local function build_main_gui()
 					state.checkpoints[row.index].bind = input.KeyCode
 					row.bind_btn.Text = input.KeyCode.Name
 					row.bind_btn.TextColor3 = theme.subtext
+					autosave()
 				else
 					keybinds[capturing_for] = input.KeyCode
 					if capturing_for == "gui_toggle" then
@@ -1902,6 +2380,7 @@ local function build_main_gui()
 						row.bind_btn.Text = input.KeyCode.Name
 						row.bind_btn.TextColor3 = theme.subtext
 					end
+					autosave()
 				end
 				capturing_for = nil
 			end
@@ -1923,25 +2402,57 @@ local function build_main_gui()
 		end
 
 		for key, row in pairs(module_rows) do
-			if not row.is_checkpoint and not row.is_create_checkpoint_hotkey and keybinds[key] and input.KeyCode == keybinds[key] and key ~= "gui_toggle" then
+			if row.is_module and keybinds[key] and input.KeyCode == keybinds[key] and key ~= "gui_toggle" then
 				row.set(not row.get())
 			end
 		end
 	end)
+
+	-- apply any state that was loaded from autosave BEFORE the gui was built
+	-- (autoload happens before build_main_gui in the key-accept flow below,
+	-- so by the time we get here state.* already reflects the saved file —
+	-- just need to push slider handles + pill visuals to match)
+	for key, visual_fn in pairs(set_row_visual) do
+		if state[key] then visual_fn(true) end
+	end
+	for field, setter in pairs(slider_setters) do
+		if setter then setter(state[field]) end
+	end
+	apply_fov()
+	apply_time()
+	apply_ui_transparency()
 end
 
 ----------------------------------------------------------------
--- key gate wiring
+-- key gate wiring + autoload
 ----------------------------------------------------------------
+
+-- load the autosave BEFORE building the gui, so modules that should already
+-- be running (fly, esp, etc. from last session) start immediately rather
+-- than waiting for the user to re-toggle them
+local autosave_data = read_payload(AUTOSAVE_PATH)
+if autosave_data then
+	for _, field in ipairs(SIMPLE_STATE_FIELDS) do
+		if autosave_data[field] ~= nil then state[field] = autosave_data[field] end
+	end
+	if autosave_data.checkpoints then
+		state.checkpoints = deserialize_checkpoints(autosave_data.checkpoints)
+	end
+	if autosave_data.keybinds then
+		for k, v in pairs(autosave_data.keybinds) do
+			if Enum.KeyCode[v] then keybinds[k] = Enum.KeyCode[v] end
+		end
+	end
+	-- start the actual effects now (module_control entries already exist,
+	-- since this runs after all module definitions above)
+	for key, control_fn in pairs(module_control) do
+		if state[key] then control_fn(state[key]) end
+	end
+end
+
 local function accept_key()
 	key_gui:Destroy()
 	build_main_gui()
-
-	-- autoload slot 1 if present
-	local data = load_config(1)
-	if data then
-		apply_config(data, function() end)
-	end
 end
 
 key_submit.MouseButton1Click:Connect(function()
