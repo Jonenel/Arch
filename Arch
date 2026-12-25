@@ -677,6 +677,19 @@ end
 ----------------------------------------------------------------
 local esp_cache = {}
 
+-- declared here, BEFORE make_esp, because make_esp's RenderStepped closure
+-- references this by name — Lua resolves a `local` by its position in the
+-- source, not by when the closure runs. A sibling `local` declared further
+-- down the file is invisible to an earlier closure and resolves as a nil
+-- global instead (verified: this exact ordering mistake throws "attempt to
+-- call a nil value" the moment the callback fires). esp_player is the ESP
+-- master switch — this is what the per-frame render loop checks to decide
+-- whether box/skeleton/hp/distance/name/tracer are allowed to draw at all,
+-- independent of their own individual toggle states.
+local function render_esp_subfeatures_enabled()
+	return state.esp_player
+end
+
 local SKELETON_PAIRS = {
 	{"Head", "UpperTorso"}, {"Head", "Torso"},
 	{"UpperTorso", "LowerTorso"},
@@ -780,6 +793,23 @@ local function make_esp(plr)
 		entry.tracer_conn = run_service.RenderStepped:Connect(function()
 			if not (entry.hrp and entry.hrp.Parent) then return end
 
+			-- master-switch gate: if esp_player is off, force every visual
+			-- off and skip the rest of the frame, regardless of what the
+			-- individual box/skeleton/hp/etc toggles are set to. This is
+			-- the actual fix for "player esp does nothing, box stays
+			-- visible after turning it off" — previously nothing here
+			-- checked state.esp_player at all.
+			if not render_esp_subfeatures_enabled() then
+				entry.name_lbl.Visible = false
+				entry.hp_track.Visible = false
+				entry.info_lbl.Visible = false
+				entry.highlight.FillTransparency = 1
+				entry.highlight.OutlineTransparency = 1
+				for _, ln in pairs(entry.skeleton_lines) do ln.Visible = false end
+				if entry.tracer_line then entry.tracer_line.Visible = false end
+				return
+			end
+
 			entry.name_lbl.Visible = state.esp_name
 			entry.hp_track.Visible = state.esp_health and entry.hum ~= nil
 			if entry.hum then
@@ -875,8 +905,12 @@ local esp_add_conn, esp_remove_conn
 local esp_active = false
 
 local function refresh_esp_active()
-	local should_be_active = state.esp_player or state.esp_box or state.esp_skeleton or state.esp_outline
+	local any_subfeature = state.esp_box or state.esp_skeleton or state.esp_outline
 		or state.esp_health or state.esp_distance or state.esp_name or state.esp_tracer
+	-- the cache itself (Highlight/BillboardGui instances) only needs to exist
+	-- when master is on AND at least one subfeature is requested; with
+	-- master off, nothing should render, so don't even keep the cache alive
+	local should_be_active = state.esp_player and any_subfeature
 	if should_be_active and not esp_active then
 		esp_active = true
 		for _, plr in ipairs(players:GetPlayers()) do make_esp(plr) end
@@ -978,16 +1012,38 @@ local function teleport_to(plr)
 	end
 end
 
+-- bug fix: the old version set bv.Parent = root — the launch velocity was
+-- applied to YOUR OWN HumanoidRootPart, not the target's. Since you can't
+-- apply a BodyVelocity to another player's character from a LocalScript
+-- (their client owns network ownership of their own parts in a default
+-- Roblox game — writes to their BodyVelocity either don't replicate or get
+-- corrected back), there's no reliable way to actually fling someone else
+-- purely client-side without an exploit-specific remote-spoofing technique,
+-- which is a different, game-specific thing. Redefined to match what was
+-- actually asked for: teleport next to the target, then spin yourself
+-- violently fast for a short burst — a "fling" in the sense of a chaotic
+-- spin-launch at their position, not a true impulse applied to them.
+local fling_spin_conn
+
 local function fling_self_into(plr)
 	local target_hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if not target_hrp then return end
 
 	root.CFrame = target_hrp.CFrame * CFrame.new(0, 0, 2)
-	local bv = Instance.new("BodyVelocity")
-	bv.MaxForce = Vector3.new(1, 1, 1) * math.huge
-	bv.Velocity = Vector3.new(math.random(-50, 50), 600, math.random(-50, 50)) * 10
-	bv.Parent = root
-	task.delay(0.25, function() bv:Destroy() end)
+
+	if fling_spin_conn then fling_spin_conn:Disconnect() end
+	local elapsed = 0
+	local FLING_SPIN_SPEED = 3600  -- degrees/sec, independent of the spinbot slider
+	local FLING_DURATION = 0.6     -- seconds
+
+	fling_spin_conn = run_service.RenderStepped:Connect(function(dt)
+		elapsed += dt
+		root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(FLING_SPIN_SPEED * dt), 0)
+		if elapsed >= FLING_DURATION then
+			fling_spin_conn:Disconnect()
+			fling_spin_conn = nil
+		end
+	end)
 end
 
 local function fling_all()
@@ -1080,23 +1136,46 @@ local function tween(inst, props, dur)
 	tween_service:Create(inst, TweenInfo.new(dur or 0.15, Enum.EasingStyle.Quad), props):Play()
 end
 
--- glow: a slightly larger, blurred-looking backdrop frame behind an element
--- using a soft ImageLabel with a radial-ish glow asset; cheap approximation
--- since Luau has no native blur — stack a semi-transparent stroke+shadow.
-local function add_glow(inst, glow_color, intensity)
-	local glow = Instance.new("ImageLabel")
-	glow.Name = "glow"
-	glow.Image = "rbxassetid://5028857472" -- soft glow radial, built-in-ish asset
-	glow.ImageColor3 = glow_color or theme.accent
-	glow.ImageTransparency = 1 - (intensity or 0.35)
-	glow.ScaleType = Enum.ScaleType.Slice
-	glow.SliceCenter = Rect.new(24, 24, 276, 276)
-	glow.Size = UDim2.new(1, 40, 1, 40)
-	glow.Position = UDim2.new(0, -20, 0, -20)
-	glow.BackgroundTransparency = 1
-	glow.ZIndex = 0
-	glow.Parent = inst
-	return glow
+-- glow: v1 used a guessed rbxassetid as a "soft radial glow" texture — it was
+-- never actually that image, so it rendered as a flat gray square (confirmed
+-- by screenshot). Fixed with zero external-asset dependency: a stack of 4
+-- UIStroke-only frames, same corner radius as the target, each slightly
+-- larger and more transparent than the last. No image, no guessed ID, and it
+-- hugs the exact rounded-rect shape of the UI instead of being a separate box.
+local function add_glow(inst, glow_color, intensity, corner_radius)
+	glow_color = glow_color or theme.accent
+	intensity = intensity or 0.35
+	corner_radius = corner_radius or 14
+
+	local holder = Instance.new("Frame")
+	holder.Name = "glow"
+	holder.BackgroundTransparency = 1
+	holder.Size = UDim2.new(1, 0, 1, 0)
+	holder.ZIndex = 0
+	holder.Parent = inst
+
+	local LAYERS = 4
+	for i = 1, LAYERS do
+		local layer = Instance.new("Frame")
+		layer.AnchorPoint = Vector2.new(0.5, 0.5)
+		layer.Position = UDim2.new(0.5, 0, 0.5, 0)
+		layer.Size = UDim2.new(1, i * 6, 1, i * 6)
+		layer.BackgroundTransparency = 1
+		layer.ZIndex = 0
+		layer.Parent = holder
+
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, corner_radius + i * 3)
+		c.Parent = layer
+
+		local s = Instance.new("UIStroke")
+		s.Color = glow_color
+		s.Thickness = 1.5
+		s.Transparency = 1 - (intensity * (1 - (i - 1) / LAYERS))
+		s.Parent = layer
+	end
+
+	return holder
 end
 
 local gui_holder = (gethui and gethui() or lp:WaitForChild("PlayerGui"))
@@ -1169,17 +1248,30 @@ corner(key_submit, 8)
 local main -- forward decl
 
 local function build_main_gui()
+	local FINAL_SIZE = UDim2.new(0, 700, 0, 480)
+	local FINAL_POS = UDim2.new(0.5, -350, 0.5, -240)
+
 	main = Instance.new("Frame")
-	main.Size = UDim2.new(0, 700, 0, 480)
-	main.Position = UDim2.new(0.5, -350, 0.5, -240)
+	-- entrance animation: start slightly smaller + fully transparent,
+	-- tween up to full size/opacity right after parenting. this is the
+	-- "loading script" animation — the panel visibly arrives instead of
+	-- popping into existence instantly.
+	main.Size = UDim2.new(0, 700 * 0.9, 0, 480 * 0.9)
+	main.Position = UDim2.new(0.5, -350 * 0.9, 0.5, -240 * 0.9)
 	main.BackgroundColor3 = theme.bg
-	main.BackgroundTransparency = state.ui_transparency
+	main.BackgroundTransparency = 1
 	main.ClipsDescendants = true
 	main.Active = true
 	main.Parent = gui_holder
 	corner(main, 14)
 	stroke(main, theme.stroke, 1)
 	add_glow(main, theme.accent, 0.18)
+
+	tween_service:Create(main, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Size = FINAL_SIZE,
+		Position = FINAL_POS,
+		BackgroundTransparency = state.ui_transparency,
+	}):Play()
 
 	-- every frame/stroke whose transparency should track the UI-transparency
 	-- slider gets registered here instead of being hunted down individually
@@ -1340,29 +1432,116 @@ local function build_main_gui()
 	local tab_buttons = {}
 	local tab_button_parts = {} -- name -> {icon=ImageLabel, lbl=TextLabel} — side table, never write custom fields on Instances
 
-	-- built-in Roblox icon asset ids (studio toolbox "topbar" style icons,
-	-- stable public asset ids) — fallback to a plain colored dot if an id
-	-- ever 404s client-side, Roblox just shows blank, acceptable degrade
-	local TAB_ICONS = {
-		movement = "rbxassetid://7733658504",  -- running figure
-		combat = "rbxassetid://7733715400",    -- crossed swords
-		visual = "rbxassetid://7733774476",    -- eye
-		misc = "rbxassetid://7733964719",      -- gear/wrench
-		settings = "rbxassetid://7734053495",  -- sliders
-	}
+	-- v1/v2 both used guessed rbxassetids for tab icons — confirmed by
+	-- screenshot they render as nothing (blank/404, Roblox just shows an
+	-- empty ImageLabel with no error). Fixed by building each icon from
+	-- primitive Frames (rectangles + rotation + UICorner), same technique
+	-- as the resize-handle nub fix earlier — zero dependency on any asset
+	-- ID actually existing or being the image I think it is.
+	local function draw_icon(container, kind)
+		-- container is an 18x18 Frame; draw into it with small sub-frames
+		local function rect(x, y, w, h, radius, rot)
+			local f = Instance.new("Frame")
+			f.Size = UDim2.new(0, w, 0, h)
+			f.Position = UDim2.new(0, x, 0, y)
+			f.BackgroundColor3 = theme.subtext
+			f.BorderSizePixel = 0
+			f.Rotation = rot or 0
+			f.Parent = container
+			if radius then
+				local c = Instance.new("UICorner")
+				c.CornerRadius = UDim.new(0, radius)
+				c.Parent = f
+			end
+			return f
+		end
+		local parts = {}
+		if kind == "movement" then
+			-- simple running-figure glyph: head dot + angled body + two legs
+			table.insert(parts, rect(7, 1, 4, 4, 2))       -- head
+			table.insert(parts, rect(6, 6, 3, 7, 1, 15))   -- torso
+			table.insert(parts, rect(3, 13, 6, 2, 1, -25)) -- back leg
+			table.insert(parts, rect(9, 13, 6, 2, 1, 20))  -- front leg
+		elseif kind == "combat" then
+			-- crossed-swords glyph: two diagonal bars + two hilt dots
+			table.insert(parts, rect(2, 8, 14, 2, 1, 45))
+			table.insert(parts, rect(2, 8, 14, 2, 1, -45))
+			table.insert(parts, rect(7, 7, 4, 4, 2))
+		elseif kind == "visual" then
+			-- eye glyph: outer ring (stroke-only frame) + pupil dot
+			local ring = Instance.new("Frame")
+			ring.Size = UDim2.new(0, 16, 0, 10)
+			ring.Position = UDim2.new(0, 1, 0, 4)
+			ring.BackgroundTransparency = 1
+			ring.Parent = container
+			local rc = Instance.new("UICorner")
+			rc.CornerRadius = UDim.new(0.5, 0)
+			rc.Parent = ring
+			local rs = Instance.new("UIStroke")
+			rs.Color = theme.subtext
+			rs.Thickness = 1.5
+			rs.Parent = ring
+			table.insert(parts, ring)
+			table.insert(parts, rect(7, 7, 4, 4, 2))
+		elseif kind == "misc" then
+			-- gear glyph: center circle + 4 small tooth rects around it
+			table.insert(parts, rect(5, 5, 8, 8, 4))
+			table.insert(parts, rect(7, 0, 4, 3, 1))
+			table.insert(parts, rect(7, 15, 4, 3, 1))
+			table.insert(parts, rect(0, 7, 3, 4, 1))
+			table.insert(parts, rect(15, 7, 3, 4, 1))
+		elseif kind == "settings" then
+			-- sliders glyph: 3 horizontal tracks with offset knobs
+			table.insert(parts, rect(2, 3, 14, 2, 1))
+			table.insert(parts, rect(10, 1, 4, 6, 2))
+			table.insert(parts, rect(2, 8, 14, 2, 1))
+			table.insert(parts, rect(4, 6, 4, 6, 2))
+			table.insert(parts, rect(2, 13, 14, 2, 1))
+			table.insert(parts, rect(12, 11, 4, 6, 2))
+		end
+		return parts
+	end
 
 	local function select_tab(name)
-		for n, page in pairs(tab_pages) do page.Visible = (n == name) end
+		for n, page in pairs(tab_pages) do
+			if n == name then
+				page.Visible = true
+				-- tab-switch animation: slide the new page in from a few
+				-- pixels below + settle, instead of an instant Visible snap.
+				-- ScrollingFrame has no GroupTransparency (that's CanvasGroup
+				-- only, and it doesn't support scrolling), so a position
+				-- micro-slide is the honest way to get a soft transition
+				-- here without restructuring every page's class.
+				local base_pos = UDim2.new(0, 12, 0, 12)
+				page.Position = UDim2.new(0, 12, 0, 20)
+				tween_service:Create(page, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					Position = base_pos,
+				}):Play()
+			else
+				page.Visible = false
+			end
+		end
 		for n, btn in pairs(tab_buttons) do
 			local active = (n == name)
 			tween(btn, { BackgroundColor3 = active and theme.accent_dim or theme.off }, 0.12)
 			local parts = tab_button_parts[n]
 			parts.lbl.TextColor3 = active and theme.accent or theme.subtext
-			parts.icon.ImageColor3 = active and theme.accent or theme.subtext
+			for _, icon_part in ipairs(parts.icon_pieces) do
+				if icon_part:IsA("UIStroke") then
+					icon_part.Color = active and theme.accent or theme.subtext
+				else
+					local s = icon_part:FindFirstChildOfClass("UIStroke")
+					if s then
+						s.Color = active and theme.accent or theme.subtext
+					else
+						icon_part.BackgroundColor3 = active and theme.accent or theme.subtext
+					end
+				end
+			end
 		end
 	end
 
-	local function make_tab_button(order, name, icon_id)
+	local function make_tab_button(order, name, icon_kind)
 		local btn = Instance.new("TextButton")
 		btn.Size = UDim2.new(1, 0, 0, 36)
 		btn.BackgroundColor3 = theme.off
@@ -1372,13 +1551,12 @@ local function build_main_gui()
 		btn.Parent = sidebar
 		corner(btn, 8)
 
-		local icon = Instance.new("ImageLabel")
-		icon.Size = UDim2.new(0, 18, 0, 18)
-		icon.Position = UDim2.new(0, 12, 0.5, -9)
-		icon.BackgroundTransparency = 1
-		icon.Image = icon_id
-		icon.ImageColor3 = theme.subtext
-		icon.Parent = btn
+		local icon_holder = Instance.new("Frame")
+		icon_holder.Size = UDim2.new(0, 18, 0, 18)
+		icon_holder.Position = UDim2.new(0, 12, 0.5, -9)
+		icon_holder.BackgroundTransparency = 1
+		icon_holder.Parent = btn
+		local icon_pieces = draw_icon(icon_holder, icon_kind)
 
 		local lbl = Instance.new("TextLabel")
 		lbl.Size = UDim2.new(1, -44, 1, 0)
@@ -1393,7 +1571,7 @@ local function build_main_gui()
 
 		btn.MouseButton1Click:Connect(function() select_tab(name) end)
 		tab_buttons[name] = btn
-		tab_button_parts[name] = { icon = icon, lbl = lbl }
+		tab_button_parts[name] = { icon_pieces = icon_pieces, lbl = lbl }
 
 		local page = Instance.new("ScrollingFrame")
 		page.Size = UDim2.new(1, -24, 1, -24)
@@ -1416,11 +1594,11 @@ local function build_main_gui()
 		return page
 	end
 
-	local page_movement = make_tab_button(1, "movement", TAB_ICONS.movement)
-	local page_combat = make_tab_button(2, "combat", TAB_ICONS.combat)
-	local page_visual = make_tab_button(3, "visual", TAB_ICONS.visual)
-	local page_misc = make_tab_button(4, "misc", TAB_ICONS.misc)
-	local page_settings = make_tab_button(5, "settings", TAB_ICONS.settings)
+	local page_movement = make_tab_button(1, "movement", "movement")
+	local page_combat = make_tab_button(2, "combat", "combat")
+	local page_visual = make_tab_button(3, "visual", "visual")
+	local page_misc = make_tab_button(4, "misc", "misc")
+	local page_settings = make_tab_button(5, "settings", "settings")
 
 	----------------------------------------------------------------
 	-- row builders — module_rows[key] = {set=, get=, bind_btn=} is a plain
@@ -1514,6 +1692,17 @@ local function build_main_gui()
 			on = val
 			tween(pill, { BackgroundColor3 = on and theme.on or theme.off }, 0.12)
 			tween(knob, { Position = on and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9), BackgroundColor3 = on and Color3.fromRGB(255,255,255) or theme.subtext }, 0.12)
+			-- turning a module ON gets a brief outward-then-back pulse on
+			-- the whole row, so flipping a toggle reads as a confirmed
+			-- action rather than a flat color swap. only on enable, not
+			-- disable, so it doesn't feel busy on rapid toggling.
+			if on then
+				local orig_size = row.Size
+				row.Size = UDim2.new(orig_size.X.Scale, orig_size.X.Offset, orig_size.Y.Scale, orig_size.Y.Offset + 3)
+				tween_service:Create(row, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					Size = orig_size,
+				}):Play()
+			end
 			if fire ~= false then toggle_apply(on) end
 		end
 		pill.MouseButton1Click:Connect(function() set(not on) end)
@@ -1876,7 +2065,7 @@ local function build_main_gui()
 	section_header(page_combat, 1, "AUTO")
 	build_toggle_row(page_combat, 2, "aimbot", "aimbot", function(on) module_control.aimbot(on); autosave() end, "aimbot")
 	build_toggle_row(page_combat, 3, "spinbot", "spinbot", function(on) module_control.spinbot(on); autosave() end, "spinbot")
-	local _, spin_speed_set = build_slider_row(page_combat, 4, "spin speed", 30, 1800, state.spin_speed, function(v)
+	local _, spin_speed_set = build_slider_row(page_combat, 4, "spin speed", 30, 36000, state.spin_speed, function(v)
 		state.spin_speed = v
 		autosave()
 	end)
@@ -1939,8 +2128,16 @@ local function build_main_gui()
 	end
 
 	local function rebuild_player_list()
+		-- bug fix: rows are TextButtons, not Frames — TextButton does NOT
+		-- inherit from Frame in Roblox's class tree (both separately inherit
+		-- GuiObject), so the old `:IsA("Frame")` check never matched and
+		-- never destroyed old rows, stacking a full duplicate set on every
+		-- rebuild (every keystroke in the filter box, every PlayerAdded).
+		-- GuiButton is the shared ancestor of TextButton/ImageButton, so
+		-- checking that (or just destroying everything unconditionally,
+		-- since this ScrollingFrame only ever holds these rows) is correct.
 		for _, child in ipairs(player_scroll:GetChildren()) do
-			if child:IsA("Frame") then child:Destroy() end
+			if child:IsA("GuiObject") then child:Destroy() end
 		end
 		player_list_rows = {}
 
@@ -1949,43 +2146,105 @@ local function build_main_gui()
 		for _, plr in ipairs(players:GetPlayers()) do
 			if plr ~= lp and (filter == "" or plr.Name:lower():find(filter, 1, true)) then
 				order += 1
-				local row = Instance.new("TextButton")
-				row.Size = UDim2.new(1, 0, 0, 44)
-				row.BackgroundColor3 = (plr.Name == selected_target_name) and theme.accent_dim or theme.off
-				row.Text = ""
-				row.AutoButtonColor = false
-				row.LayoutOrder = order
-				row.Parent = player_scroll
-				corner(row, 8)
 
-				local avatar = Instance.new("ImageLabel")
-				avatar.Size = UDim2.new(0, 32, 0, 32)
-				avatar.Position = UDim2.new(0, 6, 0.5, -16)
-				avatar.BackgroundColor3 = theme.off
-				avatar.Image = ""
-				avatar.Parent = row
-				corner(avatar, 16)
+				-- rows are now built inside pcall: if ANY property set or
+				-- child creation throws partway through, the old version
+				-- would silently leave a half-built row (background with
+				-- nothing inside — exactly the blank-bar symptom reported)
+				-- because Roblox doesn't surface handler errors in-game,
+				-- only in the dev console. This makes a build failure
+				-- visible (red error row) instead of invisible, and
+				-- rebuilds every property explicitly with safe fallbacks
+				-- so DisplayName/Name edge cases can't produce an empty
+				-- string that LOOKS blank even when nothing actually errors.
+				local build_ok, build_err = pcall(function()
+					local plr_name = plr.Name or "?"
+					local plr_display = plr.DisplayName
+					if type(plr_display) ~= "string" or plr_display == "" then
+						plr_display = plr_name
+					end
+					local display_text = (plr_display ~= plr_name)
+						and (plr_display .. " (@" .. plr_name .. ")")
+						or plr_name
 
-				task.spawn(function()
-					local content = get_avatar_thumb(plr.UserId)
-					if avatar.Parent then avatar.Image = content end
+					local row = Instance.new("TextButton")
+					row.Size = UDim2.new(1, 0, 0, 44)
+					row.BackgroundColor3 = (plr_name == selected_target_name) and theme.accent_dim or theme.off
+					row.BackgroundTransparency = 0
+					row.BorderSizePixel = 0
+					row.Text = ""
+					row.AutoButtonColor = false
+					row.Active = true
+					row.Selectable = true
+					row.LayoutOrder = order
+					row.ClipsDescendants = false
+					row.Parent = player_scroll
+					corner(row, 8)
+
+					local avatar = Instance.new("ImageLabel")
+					avatar.Size = UDim2.new(0, 32, 0, 32)
+					avatar.Position = UDim2.new(0, 6, 0.5, -16)
+					avatar.BackgroundColor3 = theme.off
+					avatar.BackgroundTransparency = 0
+					avatar.BorderSizePixel = 0
+					avatar.Image = "rbxasset://textures/ui/GuiImagePlaceholder.png"
+					avatar.ScaleType = Enum.ScaleType.Crop
+					avatar.Parent = row
+					corner(avatar, 16)
+
+					task.spawn(function()
+						local ok, content = pcall(get_avatar_thumb, plr.UserId)
+						if ok and content and avatar.Parent then
+							avatar.Image = content
+						end
+					end)
+
+					local name_lbl = Instance.new("TextLabel")
+					name_lbl.Size = UDim2.new(1, -140, 1, 0)
+					name_lbl.Position = UDim2.new(0, 48, 0, 0)
+					name_lbl.BackgroundTransparency = 1
+					name_lbl.Text = display_text
+					name_lbl.RichText = false
+					name_lbl.TextWrapped = false
+					name_lbl.TextColor3 = theme.text
+					name_lbl.Font = Enum.Font.GothamMedium
+					name_lbl.TextSize = 12
+					name_lbl.TextXAlignment = Enum.TextXAlignment.Left
+					name_lbl.TextYAlignment = Enum.TextYAlignment.Center
+					name_lbl.TextTruncate = Enum.TextTruncate.AtEnd
+					name_lbl.Parent = row
+
+					row.MouseButton1Click:Connect(function() set_selected(plr_name) end)
+
+					player_list_rows[plr_name] = { row = row }
 				end)
 
-				local name_lbl = Instance.new("TextLabel")
-				name_lbl.Size = UDim2.new(1, -140, 1, 0)
-				name_lbl.Position = UDim2.new(0, 48, 0, 0)
-				name_lbl.BackgroundTransparency = 1
-				name_lbl.Text = plr.DisplayName ~= plr.Name and (plr.DisplayName .. " (@" .. plr.Name .. ")") or plr.Name
-				name_lbl.TextColor3 = theme.text
-				name_lbl.Font = Enum.Font.GothamMedium
-				name_lbl.TextSize = 12
-				name_lbl.TextXAlignment = Enum.TextXAlignment.Left
-				name_lbl.TextTruncate = Enum.TextTruncate.AtEnd
-				name_lbl.Parent = row
+				if not build_ok then
+					-- surface the failure instead of leaving a silent blank
+					-- bar: a visible red row naming the error, so if this
+					-- ever fires again in-game you get a message instead of
+					-- a mystery empty rectangle
+					local err_row = Instance.new("TextButton")
+					err_row.Size = UDim2.new(1, 0, 0, 44)
+					err_row.BackgroundColor3 = theme.danger
+					err_row.Text = ""
+					err_row.AutoButtonColor = false
+					err_row.LayoutOrder = order
+					err_row.Parent = player_scroll
+					corner(err_row, 8)
 
-				row.MouseButton1Click:Connect(function() set_selected(plr.Name) end)
-
-				player_list_rows[plr.Name] = { row = row }
+					local err_lbl = Instance.new("TextLabel")
+					err_lbl.Size = UDim2.new(1, -16, 1, 0)
+					err_lbl.Position = UDim2.new(0, 8, 0, 0)
+					err_lbl.BackgroundTransparency = 1
+					err_lbl.Text = "row build failed: " .. tostring(build_err)
+					err_lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+					err_lbl.TextWrapped = true
+					err_lbl.Font = Enum.Font.Gotham
+					err_lbl.TextSize = 10
+					err_lbl.TextXAlignment = Enum.TextXAlignment.Left
+					err_lbl.Parent = err_row
+				end
 			end
 		end
 	end
@@ -2101,11 +2360,32 @@ local function build_main_gui()
 		autosave()
 	end)
 
-	section_header(page_misc, 5, "SESSION")
+	section_header(page_misc, 5, "EXTERNAL")
+	local iy_notice
+	local _, iy_btn = build_button_row(page_misc, 6, "infinite yield", "open", function()
+		local ok, err = pcall(function()
+			loadstring(game:HttpGet("https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source"))()
+		end)
+		if iy_notice then
+			iy_notice.Text = ok and "infinite yield loaded" or ("failed: " .. tostring(err))
+		end
+	end)
+	iy_notice = Instance.new("TextLabel")
+	iy_notice.Size = UDim2.new(1, -24, 0, 16)
+	iy_notice.BackgroundTransparency = 1
+	iy_notice.Text = ""
+	iy_notice.TextColor3 = theme.subtext
+	iy_notice.Font = Enum.Font.Gotham
+	iy_notice.TextSize = 10
+	iy_notice.TextXAlignment = Enum.TextXAlignment.Left
+	iy_notice.LayoutOrder = 7
+	iy_notice.Parent = page_misc
+
+	section_header(page_misc, 8, "SESSION")
 	local info_row = Instance.new("Frame")
 	info_row.Size = UDim2.new(1, 0, 0, 70)
 	info_row.BackgroundColor3 = theme.panel_alt
-	info_row.LayoutOrder = 6
+	info_row.LayoutOrder = 9
 	info_row.Parent = page_misc
 	corner(info_row, 10)
 	stroke(info_row, theme.stroke, 1)
@@ -2328,12 +2608,48 @@ local function build_main_gui()
 
 	local visible = true
 
+	-- hide/show animation: the old version just snapped main.Visible on/off
+	-- with no transition at all. Now it tweens a scale+fade out before
+	-- actually hiding, and tweens in after showing. Bug caught while
+	-- writing this: animating back in to a hardcoded FINAL_SIZE would
+	-- silently discard any manual resize the user made via the drag
+	-- handle — re-opening always snapped back to 700x480. Fixed by
+	-- capturing the panel's actual current size/position right before
+	-- closing and animating back to THAT, not the original default.
+	local last_size, last_pos = main.Size, main.Position
+
 	local function set_visible(v)
 		visible = v
-		main.Visible = v
-		closed_icon.Visible = not v
-		if not v then
+		if v then
+			closed_icon.Visible = false
+			main.Visible = true
+			main.Size = UDim2.new(0, last_size.X.Offset * 0.92, 0, last_size.Y.Offset * 0.92)
+			main.Position = last_pos
+			main.BackgroundTransparency = 1
+			tween_service:Create(main, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+				Size = last_size,
+				BackgroundTransparency = state.ui_transparency,
+			}):Play()
+		else
+			last_size, last_pos = main.Size, main.Position
 			closed_icon.Position = main.Position
+			local close_tween = tween_service:Create(main, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+				Size = UDim2.new(0, main.Size.X.Offset * 0.92, 0, main.Size.Y.Offset * 0.92),
+				BackgroundTransparency = 1,
+			})
+			close_tween:Play()
+			close_tween.Completed:Connect(function()
+				if not visible then
+					main.Visible = false
+					closed_icon.Visible = true
+					closed_icon.Size = UDim2.new(0, 40, 0, 40)
+					closed_icon.BackgroundTransparency = 1
+					tween_service:Create(closed_icon, TweenInfo.new(0.16, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+						Size = UDim2.new(0, 48, 0, 48),
+						BackgroundTransparency = 0,
+					}):Play()
+				end
+			end)
 		end
 	end
 
