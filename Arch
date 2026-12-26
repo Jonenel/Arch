@@ -62,8 +62,18 @@ local keybinds = {
 	esp_box = nil, esp_skeleton = nil, esp_outline = nil, esp_health = nil,
 	esp_distance = nil, esp_name = nil, esp_tracer = nil, esp_player = nil,
 	xray = nil, fullbright = nil, hitbox_expander = nil, follow = nil,
+	teleport_to_selected = nil, fling_selected = nil, create_waypoint = nil,
 	gui_toggle = Enum.KeyCode.RightShift,
 }
+
+-- one-shot bindable actions (teleport/fling/create-waypoint) aren't toggles —
+-- they have no on/off state, so they don't go through module_rows'
+-- set/get pattern. This registry maps a keybinds[] key to a plain function
+-- to call once when that key is pressed. Filled in once the corresponding
+-- buttons exist (combat tab for teleport/fling, movement tab for the
+-- waypoint creator), read by the same InputBegan dispatch loop as everything
+-- else.
+local action_binds = {}
 
 -- // FILL: server-authoritative anticheat (position/velocity delta checks) will catch fly/speed/noclip
 -- regardless of client-side smoothing. this harness is a client-trust test tool, not an evasion suite —
@@ -2050,12 +2060,41 @@ local function build_main_gui()
 	cp_create_btn.AutoButtonColor = false
 	cp_create_btn.Parent = cp_create_row
 	corner(cp_create_btn, 7)
-	cp_create_btn.MouseButton1Click:Connect(function()
+
+	local function do_create_waypoint()
 		local name = cp_name_box.Text ~= "" and cp_name_box.Text or ("checkpoint " .. (#state.checkpoints + 1))
 		create_checkpoint(name)
 		cp_name_box.Text = ""
 		rebuild_checkpoint_rows()
+	end
+	cp_create_btn.MouseButton1Click:Connect(do_create_waypoint)
+
+	-- bindable waypoint creation: pressing the key creates an auto-named
+	-- checkpoint at your current position (same fallback name the button
+	-- uses when the name box is empty) — you wouldn't realistically be
+	-- mid-typing a custom name at the moment you hit a hotkey, so this
+	-- matches the no-name-typed behavior rather than reading stale textbox
+	-- content from earlier in the session.
+	action_binds.create_waypoint = do_create_waypoint
+
+	local cp_create_bind_btn = Instance.new("TextButton")
+	cp_create_bind_btn.Size = UDim2.new(0, 44, 0, 20)
+	cp_create_bind_btn.Position = UDim2.new(1, -168, 0.5, -10)
+	cp_create_bind_btn.BackgroundColor3 = theme.off
+	cp_create_bind_btn.Text = keybinds.create_waypoint and keybinds.create_waypoint.Name or "none"
+	cp_create_bind_btn.TextColor3 = theme.subtext
+	cp_create_bind_btn.Font = Enum.Font.GothamBold
+	cp_create_bind_btn.TextSize = 10
+	cp_create_bind_btn.AutoButtonColor = false
+	cp_create_bind_btn.Parent = cp_create_row
+	corner(cp_create_bind_btn, 6)
+	stroke(cp_create_bind_btn, theme.stroke, 1)
+	cp_create_bind_btn.MouseButton1Click:Connect(function()
+		capturing_for = "create_waypoint"
+		cp_create_bind_btn.Text = "..."
+		cp_create_bind_btn.TextColor3 = theme.accent
 	end)
+	module_rows.create_waypoint = { bind_btn = cp_create_bind_btn }
 
 	rebuild_checkpoint_rows()
 
@@ -2271,7 +2310,12 @@ local function build_main_gui()
 	stroke(target_action_row, theme.stroke, 1)
 	register_transparency(target_action_row, "bg", 0)
 
-	local function make_action_btn(parent, x_offset, width, text, color, callback)
+	-- make_action_btn now also takes an optional bind_key: when given, a
+	-- small rebind pill is drawn to the right of the button (same visual
+	-- language as build_toggle_row's bind buttons), and the action is
+	-- registered in action_binds so the InputBegan dispatch loop can fire
+	-- it on keypress, identical to a click.
+	local function make_action_btn(parent, x_offset, width, text, color, callback, bind_key)
 		local btn = Instance.new("TextButton")
 		btn.Size = UDim2.new(0, width, 0, 26)
 		btn.Position = UDim2.new(0, x_offset, 0.5, -13)
@@ -2284,17 +2328,47 @@ local function build_main_gui()
 		btn.Parent = parent
 		corner(btn, 7)
 		btn.MouseButton1Click:Connect(callback)
+
+		if bind_key then
+			action_binds[bind_key] = callback
+
+			local bind_btn = Instance.new("TextButton")
+			bind_btn.Size = UDim2.new(0, 44, 0, 20)
+			bind_btn.Position = UDim2.new(0, x_offset + width + 6, 0.5, -10)
+			bind_btn.BackgroundColor3 = theme.off
+			bind_btn.Text = keybinds[bind_key] and keybinds[bind_key].Name or "none"
+			bind_btn.TextColor3 = theme.subtext
+			bind_btn.Font = Enum.Font.GothamBold
+			bind_btn.TextSize = 10
+			bind_btn.AutoButtonColor = false
+			bind_btn.Parent = parent
+			corner(bind_btn, 6)
+			stroke(bind_btn, theme.stroke, 1)
+			bind_btn.MouseButton1Click:Connect(function()
+				capturing_for = bind_key
+				bind_btn.Text = "..."
+				bind_btn.TextColor3 = theme.accent
+			end)
+			-- registered in module_rows purely so the keybind-capture
+			-- handler (which looks up module_rows[capturing_for].bind_btn
+			-- to update its text after a key is pressed) can find this
+			-- button — it does NOT set is_module, so the toggle-dispatch
+			-- loop correctly skips it (one-shot actions go through
+			-- action_binds instead, checked separately in that same loop).
+			module_rows[bind_key] = { bind_btn = bind_btn }
+		end
+
 		return btn
 	end
 
-	make_action_btn(target_action_row, 14, 150, "teleport to", theme.accent_dim, function()
+	make_action_btn(target_action_row, 14, 130, "teleport to", theme.accent_dim, function()
 		local plr = get_selected_player()
 		if plr then teleport_to(plr) end
-	end)
-	make_action_btn(target_action_row, 172, 110, "fling", theme.danger, function()
+	end, "teleport_to_selected")
+	make_action_btn(target_action_row, 198, 90, "fling", theme.danger, function()
 		local plr = get_selected_player()
 		if plr then fling_self_into(plr) end
-	end)
+	end, "fling_selected")
 
 	local follow_row, follow_set = build_toggle_row(page_combat, 12, "follow selected", "follow", function(on)
 		if on then
@@ -2497,6 +2571,108 @@ local function build_main_gui()
 
 	section_header(page_settings, 5 + CONFIG_SLOTS, "GENERAL")
 	build_toggle_row(page_settings, 6 + CONFIG_SLOTS, "toggle gui", "gui_toggle", function() end)
+
+	----------------------------------------------------------------
+	-- panic / self-destruct — bottom of settings, bottom of the tab order.
+	-- Tears down every active module (via the same module_control registry
+	-- apply_config uses, so it's guaranteed to cover everything that can be
+	-- toggled — no separate hand-maintained list to drift out of sync) and
+	-- then destroys the entire gui. Two-click confirm (button text flips to
+	-- "click again to confirm" for 3s) so an accidental misclick doesn't nuke
+	-- the session.
+	----------------------------------------------------------------
+	section_header(page_settings, 7 + CONFIG_SLOTS, "DANGER ZONE")
+
+	local panic_row = Instance.new("Frame")
+	panic_row.Size = UDim2.new(1, 0, 0, 54)
+	panic_row.BackgroundColor3 = theme.panel_alt
+	panic_row.LayoutOrder = 8 + CONFIG_SLOTS
+	panic_row.Parent = page_settings
+	corner(panic_row, 10)
+	local panic_stroke = stroke(panic_row, theme.danger, 1)
+	register_transparency(panic_row, "bg", 0)
+
+	local panic_label = Instance.new("TextLabel")
+	panic_label.Size = UDim2.new(1, -24, 0, 18)
+	panic_label.Position = UDim2.new(0, 14, 0, 8)
+	panic_label.BackgroundTransparency = 1
+	panic_label.Text = "panic / self-destruct"
+	panic_label.TextColor3 = theme.text
+	panic_label.Font = Enum.Font.GothamBold
+	panic_label.TextSize = 13
+	panic_label.TextXAlignment = Enum.TextXAlignment.Left
+	panic_label.Parent = panic_row
+
+	local panic_sub = Instance.new("TextLabel")
+	panic_sub.Size = UDim2.new(1, -150, 0, 16)
+	panic_sub.Position = UDim2.new(0, 14, 0, 28)
+	panic_sub.BackgroundTransparency = 1
+	panic_sub.Text = "disables every module and removes the ui"
+	panic_sub.TextColor3 = theme.subtext
+	panic_sub.Font = Enum.Font.Gotham
+	panic_sub.TextSize = 10
+	panic_sub.TextXAlignment = Enum.TextXAlignment.Left
+	panic_sub.Parent = panic_row
+
+	local panic_btn = Instance.new("TextButton")
+	panic_btn.Size = UDim2.new(0, 120, 0, 28)
+	panic_btn.Position = UDim2.new(1, -134, 0.5, -14)
+	panic_btn.BackgroundColor3 = theme.danger
+	panic_btn.Text = "panic"
+	panic_btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	panic_btn.Font = Enum.Font.GothamBold
+	panic_btn.TextSize = 12
+	panic_btn.AutoButtonColor = false
+	panic_btn.Parent = panic_row
+	corner(panic_btn, 7)
+
+	local function do_panic()
+		-- turn off every module through the same registry apply_config
+		-- uses for re-driving state — guarantees this covers fly, noclip,
+		-- speed, every esp sub-toggle, aimbot, spinbot, hitbox expander,
+		-- fullbright, xray, anti-afk, namehider, follow, click_tp, inf_jump,
+		-- without a second hand-maintained list that could drift out of
+		-- sync with module_control as features get added later.
+		for _, control_fn in pairs(module_control) do
+			pcall(control_fn, false)
+		end
+		-- fling's standalone spin loop and the fling-spin connection aren't
+		-- in module_control (fling is a one-shot action, not a toggle), so
+		-- it's stopped explicitly here too.
+		if fling_spin_conn then fling_spin_conn:Disconnect(); fling_spin_conn = nil end
+
+		-- pcall-wrapped: key_gui is already destroyed by this point in the
+		-- normal flow (accept_key destroys it before build_main_gui runs),
+		-- so calling :Destroy() on it again here is a defensive no-op for
+		-- an edge case, not an expected path — Roblox treats a second
+		-- Destroy() on an already-destroyed instance as a harmless no-op,
+		-- but wrapping costs nothing and matches how the rest of this file
+		-- treats anything that touches instance lifecycle during teardown.
+		pcall(function() main:Destroy() end)
+		pcall(function() closed_icon:Destroy() end)
+		pcall(function() key_gui:Destroy() end)
+	end
+
+	local panic_armed = false
+	local panic_reset_token = 0
+	panic_btn.MouseButton1Click:Connect(function()
+		if not panic_armed then
+			panic_armed = true
+			panic_reset_token += 1
+			local this_token = panic_reset_token
+			panic_btn.Text = "click again"
+			panic_btn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			tween(panic_btn, { BackgroundColor3 = theme.danger }, 0.3)
+			task.delay(3, function()
+				if this_token == panic_reset_token then
+					panic_armed = false
+					panic_btn.Text = "panic"
+				end
+			end)
+		else
+			do_panic()
+		end
+	end)
 
 	select_tab("movement")
 
@@ -2720,6 +2896,16 @@ local function build_main_gui()
 		for key, row in pairs(module_rows) do
 			if row.is_module and keybinds[key] and input.KeyCode == keybinds[key] and key ~= "gui_toggle" then
 				row.set(not row.get())
+			end
+		end
+
+		-- one-shot action binds: teleport-to-selected, fling-selected,
+		-- create-waypoint. Unlike module_rows entries these have no on/off
+		-- state to toggle — pressing the key just calls the function once,
+		-- same as a click.
+		for key, fn in pairs(action_binds) do
+			if keybinds[key] and input.KeyCode == keybinds[key] then
+				fn()
 			end
 		end
 	end)
